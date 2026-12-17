@@ -46168,6 +46168,69 @@ var jsYaml = {
   safeDump
 };
 
+// src/models/types.ts
+var EXIT_CODES = {
+  FILE_NOT_FOUND: 1,
+  FILE_EXISTS: 1,
+  FILE_READ_ERROR: 1,
+  INVALID_OPENAPI: 2,
+  UNSUPPORTED_VERSION: 2,
+  WRITE_ERROR: 3,
+  UNKNOWN_OPTION: 1,
+  MISSING_ARGUMENT: 1
+};
+
+class AppError extends Error {
+  code;
+  hint;
+  cause;
+  constructor(code, message, hint, cause) {
+    super(message);
+    this.code = code;
+    this.hint = hint;
+    this.cause = cause;
+    this.name = "AppError";
+  }
+  get exitCode() {
+    return EXIT_CODES[this.code];
+  }
+}
+
+// src/utils/error-handler.ts
+var ErrorMessages = {
+  fileNotFound(path) {
+    return new AppError("FILE_NOT_FOUND", `파일을 찾을 수 없습니다: ${path}`, "경로를 확인하세요.");
+  },
+  fileExists(path) {
+    return new AppError("FILE_EXISTS", `출력 파일이 이미 존재합니다: ${path}`, "--force 옵션을 사용하거나 다른 경로를 지정하세요.");
+  },
+  invalidOpenApi(cause) {
+    return new AppError("INVALID_OPENAPI", "유효하지 않은 OpenAPI 문서입니다.", "OpenAPI v3 형식인지 확인하세요.", cause);
+  },
+  unsupportedVersion() {
+    return new AppError("UNSUPPORTED_VERSION", "OpenAPI v2는 지원하지 않습니다.", "v3로 변환 후 다시 시도하세요.");
+  },
+  writeError(path) {
+    return new AppError("WRITE_ERROR", `출력 파일을 저장할 수 없습니다: ${path}`, "디렉토리 권한을 확인하세요.");
+  },
+  unknownOption(option) {
+    return new AppError("UNKNOWN_OPTION", `알 수 없는 옵션: ${option}`, "'otd --help'로 사용 가능한 옵션을 확인하세요.");
+  },
+  missingArgument() {
+    return new AppError("MISSING_ARGUMENT", "입력 파일이 지정되지 않았습니다.", "'otd --help'를 실행하세요.");
+  }
+};
+
+// src/parser/validate.ts
+function validateOpenApiDocument(api) {
+  if (!("openapi" in api) || typeof api.openapi !== "string")
+    throw ErrorMessages.unsupportedVersion();
+  if (!api.openapi.startsWith("3.")) {
+    throw new AppError("UNSUPPORTED_VERSION", `지원하지 않는 OpenAPI 버전입니다: ${api.openapi}`, "OpenAPI 3.0.x 또는 3.1.x 버전을 사용하세요.");
+  }
+  return api;
+}
+
 // node_modules/openapi-sampler/src/utils.js
 var SKIP_SYMBOL = Symbol("skip");
 function pad(number) {
@@ -48270,106 +48333,69 @@ var PARAMETER_TYPE_ORDER = ["path", "query", "header", "cookie"];
 var SHEET_NAME_FORBIDDEN = /[*?:/\\[\]]/g;
 var MAX_SHEET_NAME_LENGTH = 31;
 function sanitizeSheetName(rawName, usedNames) {
-  let name = rawName.replace(SHEET_NAME_FORBIDDEN, " ").replace(/^'+|'+$/g, "").trim().replace(/\s+/g, " ");
-  if (name.length === 0)
-    name = "Untitled";
-  name = name.substring(0, MAX_SHEET_NAME_LENGTH);
-  let candidate = name;
-  let suffix = 2;
-  while (usedNames.has(candidate.toLowerCase())) {
-    const suffixStr = ` (${suffix})`;
-    candidate = `${name.substring(0, MAX_SHEET_NAME_LENGTH - suffixStr.length)}${suffixStr}`;
-    suffix++;
-    if (suffix > 99)
-      break;
+  const name = rawName.toWellFormed().replace(SHEET_NAME_FORBIDDEN, " ").replace(/^['\s]+|['\s]+$/g, "").replace(/\s+/g, " ") || "Untitled";
+  for (let i = 1;; i++) {
+    const suffix = i === 1 ? "" : ` (${i})`;
+    const prefix = name.slice(0, MAX_SHEET_NAME_LENGTH - suffix.length).replace(/[\ud800-\udbff]$/, "").replace(/['\s]+$/, "");
+    const candidate = prefix + suffix;
+    const key = candidate.toLowerCase();
+    if (key === "history" || usedNames.has(key))
+      continue;
+    usedNames.add(key);
+    return candidate;
   }
-  usedNames.add(candidate.toLowerCase());
-  return candidate;
 }
 
 // src/transformer/endpoint-extractor.ts
 var HTTP_METHODS = ["GET", "POST", "PATCH", "PUT", "DELETE", "HEAD", "OPTIONS"];
 function extractEndpoints(document2) {
-  return {
-    meta: extractMetaInfo(document2),
-    securitySchemes: extractSecuritySchemes(document2),
-    endpoints: extractAllEndpoints(document2),
-    tags: extractTags(document2)
-  };
-}
-function extractTags(document2) {
-  return (document2.tags ?? []).map((tag) => ({
-    name: tag.name,
-    description: tag.description
-  }));
-}
-function extractMetaInfo(document2) {
-  const info = document2.info;
-  const servers = (document2.servers ?? []).map((server) => ({
-    url: server.url,
-    description: server.description
-  }));
-  return {
-    title: info.title,
-    version: info.version,
-    description: info.description ?? "",
-    servers
-  };
-}
-function extractSecuritySchemes(document2) {
-  const schemes = document2.components?.securitySchemes ?? {};
-  const result = [];
-  for (const [name, schemeOrRef] of Object.entries(schemes)) {
-    const scheme = schemeOrRef;
-    const schemeInfo = {
-      name,
-      type: scheme.type,
-      description: scheme.description
-    };
-    if (scheme.type === "apiKey") {
-      schemeInfo.in = scheme.in;
-      schemeInfo.parameterName = scheme.name;
-    } else if (scheme.type === "http") {
-      schemeInfo.scheme = scheme.scheme;
-      schemeInfo.bearerFormat = scheme.bearerFormat;
+  const { title, version, description } = document2.info;
+  const endpoints = [];
+  for (const [path, item] of Object.entries(document2.paths ?? {})) {
+    if (!item)
+      continue;
+    for (const method of HTTP_METHODS) {
+      const operation = item[method.toLowerCase()];
+      if (operation)
+        endpoints.push(extractEndpointInfo(path, method, operation, item));
     }
-    result.push(schemeInfo);
+  }
+  return {
+    meta: {
+      title,
+      version,
+      description: description ?? "",
+      servers: (document2.servers ?? []).map(({ url, description }) => ({ url, description }))
+    },
+    securitySchemes: Object.entries(document2.components?.securitySchemes ?? {}).map(([name, entry]) => securityScheme(name, entry)),
+    endpoints,
+    tags: (document2.tags ?? []).map(({ name, description }) => ({ name, description }))
+  };
+}
+function securityScheme(name, scheme) {
+  const result = { name, type: scheme.type, description: scheme.description };
+  if (scheme.type === "apiKey") {
+    result.in = scheme.in;
+    result.parameterName = scheme.name;
+  } else if (scheme.type === "http") {
+    result.scheme = scheme.scheme;
+    result.bearerFormat = scheme.bearerFormat;
   }
   return result;
 }
-function extractAllEndpoints(document2) {
-  const endpoints = [];
-  const paths = document2.paths ?? {};
-  for (const [path, pathItem] of Object.entries(paths)) {
-    if (!pathItem)
-      continue;
-    for (const method of HTTP_METHODS) {
-      const methodKey = method.toLowerCase();
-      const operation = pathItem[methodKey];
-      if (operation) {
-        endpoints.push(extractEndpointInfo(path, method, operation, pathItem));
-      }
+function extractEndpointInfo(path, method, operation, pathItem) {
+  const paramMap = new Map;
+  for (const params of [pathItem.parameters, operation.parameters]) {
+    for (const param of params ?? []) {
+      paramMap.set(`${param.in}|${param.name}`, param);
     }
   }
-  return endpoints;
-}
-function extractEndpointInfo(path, method, operation, pathItem) {
-  const pathParams = pathItem.parameters ?? [];
-  const operationParams = operation.parameters ?? [];
-  const paramMap = new Map;
-  for (const param of pathParams) {
-    paramMap.set(`${param.in}|${param.name}`, param);
-  }
-  for (const param of operationParams) {
-    paramMap.set(`${param.in}|${param.name}`, param);
-  }
-  const allParams = Array.from(paramMap.values());
   return {
     method,
     path,
     summary: operation.summary ?? "",
     description: operation.description ?? "",
-    parameters: allParams.map(extractParameterInfo),
+    parameters: Array.from(paramMap.values(), extractParameterInfo),
     requestBodies: extractAllRequestBodies(operation.requestBody),
     responses: extractResponsesInfo(operation.responses),
     tags: operation.tags ?? [],
@@ -48378,17 +48404,8 @@ function extractEndpointInfo(path, method, operation, pathItem) {
 }
 function extractParameterInfo(param) {
   const schema = param.schema;
-  let example;
-  const rawExample = param.example ?? schema?.example;
-  if (rawExample !== undefined) {
-    example = formatParameterExample(param, rawExample);
-  }
-  let type = schema?.type ?? "string";
-  if (schema?.type === "array" && schema.items) {
-    const itemSchema = schema.items;
-    const itemType = itemSchema.type ?? "string";
-    type = `array<${itemType}>`;
-  }
+  const example = param.example ?? schema?.example;
+  const type = schema?.type === "array" && schema.items ? `array<${schema.items.type ?? "string"}>` : schema?.type ?? "string";
   return {
     name: param.name,
     in: param.in,
@@ -48396,50 +48413,51 @@ function extractParameterInfo(param) {
     type,
     format: schema?.format,
     description: param.description,
-    example
+    example: example === undefined ? undefined : formatParameterExample(param, example)
   };
 }
-function formatParameterExample(param, rawExample) {
-  if (param.in === "query") {
-    if (Array.isArray(rawExample)) {
-      const style = param.style ?? "form";
-      const explode = param.explode ?? style === "form";
-      if (explode) {
-        return rawExample.map((v) => `${param.name}=${encodeURIComponent(String(v))}`).join("&");
-      }
-      return `${param.name}=${rawExample.map((v) => encodeURIComponent(String(v))).join(",")}`;
-    }
-    return `${param.name}=${encodeURIComponent(String(rawExample))}`;
-  }
-  if (typeof rawExample === "string") {
-    return rawExample;
-  }
-  return JSON.stringify(rawExample);
+function formatParameterExample(param, example) {
+  if (param.in !== "query")
+    return typeof example === "string" ? example : JSON.stringify(example);
+  const key = encodeURIComponent(param.name);
+  const encode = (value) => encodeURIComponent(String(value));
+  if (!Array.isArray(example))
+    return `${key}=${encode(example)}`;
+  const explode = param.explode ?? (param.style ?? "form") === "form";
+  return explode ? example.map((v) => `${key}=${encode(v)}`).join("&") : `${key}=${example.map(encode).join(",")}`;
 }
 function extractAllRequestBodies(requestBody) {
   if (!requestBody?.content)
     return [];
-  const required = requestBody.required ?? false;
+  return extractContent(requestBody.content).map((entry) => ({
+    required: requestBody.required ?? false,
+    ...entry
+  }));
+}
+function extractContent(content) {
   const result = [];
   const grouped = new Map;
-  for (const [contentType, mediaType] of Object.entries(requestBody.content)) {
-    const entry = buildMediaTypeEntry(mediaType);
+  const entries = Object.entries(content);
+  for (const [contentType, mediaType] of entries) {
+    const schemaObject = mediaType.schema;
+    const resolved = schemaObject && resolveComposedSchema(schemaObject);
+    const schema = schemaToString(resolved);
+    const properties = extractSchemaProperties(resolved);
     if (isFileContentType(contentType)) {
-      result.push({
-        required,
-        contentType,
-        schema: entry.schemaText || "(파일)",
-        properties: entry.properties,
-        samples: []
-      });
+      result.push({ contentType, schema: schema || "(파일)", properties, samples: [] });
       continue;
     }
-    const signature = buildSchemaSignature(entry.schemaText, entry.properties);
-    addGroupedEntry(grouped, signature, contentType, entry);
+    const signature = entries.length === 1 ? schema : buildSchemaSignature(schema, properties);
+    let group = grouped.get(signature);
+    if (!group) {
+      group = { contentTypes: [], schema, properties, schemaObject, examples: new Map };
+      grouped.set(signature, group);
+    }
+    group.contentTypes.push(contentType);
+    collectExamples(group.examples, mediaType);
   }
   for (const entry of grouped.values()) {
     result.push({
-      required,
       contentType: entry.contentTypes.join(", "),
       schema: entry.schema,
       properties: entry.properties,
@@ -48448,258 +48466,118 @@ function extractAllRequestBodies(requestBody) {
   }
   return result;
 }
-function extractMediaTypeExamples(mediaType) {
-  const result = new Map;
-  if (mediaType.examples) {
-    for (const [name, exampleOrRef] of Object.entries(mediaType.examples)) {
-      const example = exampleOrRef;
-      if (example.value !== undefined) {
-        result.set(name, {
-          name,
-          summary: example.summary,
-          value: typeof example.value === "string" ? example.value : JSON.stringify(example.value, null, 2)
-        });
-      }
-    }
+function collectExamples(target, media) {
+  const format = (value) => typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  let named = false;
+  for (const [name, entry] of Object.entries(media.examples ?? {})) {
+    const { summary, value } = entry;
+    if (value === undefined)
+      continue;
+    named = true;
+    if (!target.has(name))
+      target.set(name, { name, summary, value: format(value) });
   }
-  if (result.size === 0 && mediaType.example !== undefined) {
-    result.set("default", {
-      value: typeof mediaType.example === "string" ? mediaType.example : JSON.stringify(mediaType.example, null, 2)
-    });
+  if (!named && media.example !== undefined && !target.has("default")) {
+    target.set("default", { value: format(media.example) });
   }
-  return result;
 }
 function extractResponsesInfo(responses) {
-  const result = [];
-  for (const [statusCode, responseOrRef] of Object.entries(responses)) {
-    const response = responseOrRef;
-    const description = response.description ?? "";
-    const contentEntries = response.content ? Object.entries(response.content) : [];
-    if (contentEntries.length === 0) {
-      result.push({
-        statusCode,
-        description,
-        properties: [],
-        samples: []
-      });
-      continue;
-    }
-    const grouped = groupResponseContentEntries(contentEntries, result, statusCode, description);
-    for (const entry of grouped.values()) {
-      result.push({
-        statusCode,
-        description,
-        contentType: entry.contentTypes.join(", "),
-        schema: entry.schema,
-        properties: entry.properties,
-        samples: resolveSamples(entry)
-      });
-    }
-  }
-  return result;
-}
-function buildMediaTypeEntry(mediaType) {
-  const schema = mediaType?.schema;
-  return {
-    schemaText: schemaToString(schema),
-    properties: extractSchemaProperties(schema),
-    schemaObject: schema,
-    examples: extractMediaTypeExamples(mediaType)
-  };
-}
-function addGroupedEntry(grouped, signature, contentType, entry) {
-  const existing = grouped.get(signature);
-  if (existing) {
-    existing.contentTypes.push(contentType);
-    mergeExamples(existing.examples, entry.examples);
-    return;
-  }
-  grouped.set(signature, {
-    contentTypes: [contentType],
-    schema: entry.schemaText,
-    properties: entry.properties,
-    schemaObject: entry.schemaObject,
-    examples: entry.examples
+  return Object.entries(responses).flatMap(([statusCode, entry]) => {
+    const { description, content } = entry;
+    const meta = { statusCode, description: description ?? "" };
+    const bodies = content ? extractContent(content) : [];
+    return bodies.length ? bodies.map((body) => ({ ...meta, ...body })) : [{ ...meta, properties: [], samples: [] }];
   });
 }
-function mergeExamples(target, source) {
-  for (const [name, sample] of source) {
-    if (!target.has(name)) {
-      target.set(name, sample);
-    }
+function resolveSamples({ examples, schemaObject }) {
+  if (examples.size)
+    return [...examples.values()];
+  if (!schemaObject)
+    return [];
+  try {
+    const value = JSON.stringify(sample(schemaObject), null, 2);
+    return value ? [{ value }] : [];
+  } catch {
+    return [];
   }
-}
-function resolveSamples(entry) {
-  const samples = Array.from(entry.examples.values());
-  if (samples.length > 0) {
-    return samples;
-  }
-  const generated = generateSampleJson(entry.schemaObject);
-  return generated ? [{ value: generated }] : [];
-}
-function groupResponseContentEntries(contentEntries, result, statusCode, description) {
-  const grouped = new Map;
-  for (const [contentType, mediaType] of contentEntries) {
-    const entry = buildMediaTypeEntry(mediaType);
-    if (isFileContentType(contentType)) {
-      result.push({
-        statusCode,
-        description,
-        contentType,
-        schema: entry.schemaText || "(파일)",
-        properties: entry.properties,
-        samples: []
-      });
-      continue;
-    }
-    const signature = buildSchemaSignature(entry.schemaText, entry.properties);
-    addGroupedEntry(grouped, signature, contentType, entry);
-  }
-  return grouped;
 }
 function buildSchemaSignature(schema, properties) {
-  const normalized = [...properties].sort((a, b) => {
-    if (a.name !== b.name)
-      return a.name.localeCompare(b.name);
-    if (a.type !== b.type)
-      return a.type.localeCompare(b.type);
-    return (a.format ?? "").localeCompare(b.format ?? "");
-  });
-  const parts = normalized.map((prop) => {
-    const base = [
-      prop.name,
-      prop.type,
-      prop.format ?? "",
-      prop.required ? "1" : "0",
-      prop.description ?? ""
-    ].join("|");
-    if (prop.children && prop.children.length > 0) {
-      return `${base}[${buildSchemaSignature("", prop.children)}]`;
-    }
-    return base;
-  });
-  return `${schema}::${parts.join("||")}`;
+  function normalize(fields) {
+    return [...fields].sort((a, b) => a.name.localeCompare(b.name)).map(({ name, type, format, required, description, children }) => [
+      name,
+      type,
+      format ?? "",
+      required,
+      description ?? "",
+      children && normalize(children)
+    ]);
+  }
+  return JSON.stringify([schema, normalize(properties)]);
 }
 var MAX_SCHEMA_DEPTH = 5;
-function getComposedSubSchemas(schema) {
-  return [
-    ...schema.allOf ?? [],
-    ...schema.oneOf ?? [],
-    ...schema.anyOf ?? []
-  ];
-}
-function mergeResolvedSubSchema(resolved, target, mergeRequired) {
-  if (resolved.properties) {
-    Object.assign(target.properties, resolved.properties);
-  }
-  if (mergeRequired && resolved.required) {
-    target.required.push(...resolved.required);
-  }
-  target.type ??= resolved.type;
-  target.items ??= "items" in resolved ? resolved.items : undefined;
-}
 var MAX_COMPOSED_DEPTH = 10;
 function resolveComposedSchema(schema, depth = 0) {
-  const composed = getComposedSubSchemas(schema);
-  if (composed.length === 0 || depth > MAX_COMPOSED_DEPTH)
+  if (depth > MAX_COMPOSED_DEPTH || !(schema.allOf?.length || schema.oneOf?.length || schema.anyOf?.length))
     return schema;
-  const target = {
-    properties: { ...schema.properties ?? {} },
-    required: [...schema.required ?? []],
-    type: schema.type,
-    items: "items" in schema ? schema.items : undefined
-  };
-  for (const sub of schema.allOf ?? []) {
-    mergeResolvedSubSchema(resolveComposedSchema(sub, depth + 1), target, true);
+  const { allOf, oneOf, anyOf, ...rest } = schema;
+  const properties = Object.assign(Object.create(null), schema.properties);
+  const required = new Set(schema.required);
+  let type = schema.type;
+  let items = "items" in schema ? schema.items : undefined;
+  function merge(branches, inheritRequired) {
+    for (const branch of branches ?? []) {
+      const sub = resolveComposedSchema(branch, depth + 1);
+      Object.assign(properties, sub.properties);
+      if (inheritRequired)
+        sub.required?.forEach((name) => {
+          required.add(name);
+        });
+      type ??= sub.type;
+      if ("items" in sub)
+        items ??= sub.items;
+    }
   }
-  for (const sub of [
-    ...schema.oneOf ?? [],
-    ...schema.anyOf ?? []
-  ]) {
-    mergeResolvedSubSchema(resolveComposedSchema(sub, depth + 1), target, false);
-  }
-  const { allOf: _allOf, oneOf: _oneOf, anyOf: _anyOf, ...rest } = schema;
+  merge(allOf, true);
+  merge(oneOf, false);
+  merge(anyOf, false);
   return {
     ...rest,
-    ...target.type ? { type: target.type } : {},
-    ...Object.keys(target.properties).length > 0 ? { properties: target.properties } : {},
-    ...target.required.length > 0 ? { required: [...new Set(target.required)] } : {},
-    ...target.items ? { items: target.items } : {}
+    ...type ? { type } : {},
+    ...Object.keys(properties).length ? { properties } : {},
+    ...required.size ? { required: [...required] } : {},
+    ...items ? { items } : {}
   };
-}
-function extractArrayChildren(propSchema, depth) {
-  if (propSchema.type !== "array" || !propSchema.items)
-    return;
-  const itemSchema = resolveComposedSchema(propSchema.items);
-  const itemType = itemSchema.type ?? "object";
-  if (itemType === "object" && itemSchema.properties) {
-    return extractSchemaProperties(itemSchema, depth + 1);
-  }
-  return;
-}
-function extractObjectChildren(propSchema, depth) {
-  const isObject = propSchema.type === "object" || !propSchema.type;
-  if (isObject && propSchema.properties) {
-    return extractSchemaProperties(propSchema, depth + 1);
-  }
-  return;
 }
 function extractSchemaProperties(schema, depth = 0) {
   if (!schema || depth > MAX_SCHEMA_DEPTH)
     return [];
-  const resolved = resolveComposedSchema(schema);
-  const properties = [];
-  if (resolved.properties) {
-    const requiredFields = new Set(resolved.required ?? []);
-    for (const [name, propSchemaOrRef] of Object.entries(resolved.properties)) {
-      const propSchema = propSchemaOrRef;
-      properties.push(extractSingleProperty(name, propSchema, requiredFields, depth));
-    }
-  }
-  if (resolved.type === "array" && resolved.items) {
-    properties.push(extractArrayItemsProperty(resolved.items, depth));
-  }
-  return properties;
+  const required = new Set(schema.required);
+  const fields = Object.entries(schema.properties ?? {}).map(([name, property]) => fieldInfo(property, depth, { name, required: required.has(name) }));
+  if (schema.type === "array" && schema.items)
+    fields.push(fieldInfo(schema.items, depth));
+  return fields;
 }
-function extractSingleProperty(name, propSchema, requiredFields, depth) {
-  const resolved = resolveComposedSchema(propSchema);
-  let type = resolved.type ?? "object";
-  if (resolved.type === "array" && resolved.items) {
-    const itemSchema = resolveComposedSchema(resolved.items);
-    type = `array<${itemSchema.type ?? "object"}>`;
-  }
-  const children = extractArrayChildren(resolved, depth) ?? extractObjectChildren(resolved, depth);
-  const prop = {
-    name,
-    type,
-    format: resolved.format,
-    required: requiredFields.has(name),
-    description: resolved.description
+function fieldInfo(schema, depth, property) {
+  const field = resolveComposedSchema(schema);
+  const item = property && field.type === "array" && field.items ? resolveComposedSchema(field.items) : undefined;
+  const nested = item ?? field;
+  const result = {
+    name: property?.name ?? "(items)",
+    type: item ? `array<${item.type ?? "object"}>` : field.type ?? "object",
+    format: field.format,
+    required: property?.required ?? false,
+    description: field.description
   };
-  if (children && children.length > 0) {
-    prop.children = children;
+  if ((nested.type ?? "object") === "object" && nested.properties) {
+    const children = extractSchemaProperties(nested, depth + 1);
+    if (children.length)
+      result.children = children;
   }
-  return prop;
+  return result;
 }
-function extractArrayItemsProperty(itemSchema, depth) {
-  const resolved = resolveComposedSchema(itemSchema);
-  const prop = {
-    name: "(items)",
-    type: resolved.type ?? "object",
-    format: resolved.format,
-    required: false,
-    description: resolved.description
-  };
-  const children = extractObjectChildren(resolved, depth);
-  if (children && children.length > 0) {
-    prop.children = children;
-  }
-  return prop;
-}
-function schemaToString(schema) {
-  if (!schema)
+function schemaToString(resolved) {
+  if (!resolved)
     return "";
-  const resolved = resolveComposedSchema(schema);
   if (resolved.type === "array") {
     if (!resolved.items || typeof resolved.items === "boolean") {
       return "array<unknown>";
@@ -48717,1181 +48595,560 @@ function schemaToString(schema) {
   }
   return resolved.type ?? "unknown";
 }
-function generateSampleJson(schema) {
-  if (!schema)
-    return;
-  try {
-    const sample2 = sample(schema);
-    return JSON.stringify(sample2, null, 2);
-  } catch {
-    return;
-  }
-}
 
 // src/writer/xlsx-writer.ts
 var import_exceljs = __toESM(require_exceljs_min(), 1);
-var HEADER_STYLE = {
-  font: { bold: true, color: { argb: "FF1F1F1F" } },
-  fill: { type: "pattern", pattern: "solid", fgColor: { argb: "FFD9E2F3" } },
-  alignment: { vertical: "middle", horizontal: "center" },
-  border: {
-    top: { style: "thin" },
-    left: { style: "thin" },
-    bottom: { style: "thin" },
-    right: { style: "thin" }
-  }
-};
-var SECTION_HEADER_STYLE = {
-  font: { bold: true, size: 12, color: { argb: "FFFFFFFF" } },
-  fill: { type: "pattern", pattern: "solid", fgColor: { argb: "FF4472C4" } },
-  alignment: { vertical: "middle" },
-  border: {
-    top: { style: "thin" },
-    left: { style: "thin" },
-    bottom: { style: "thin" },
-    right: { style: "thin" }
-  }
-};
-var SUBTITLE_STYLE = {
-  ...SECTION_HEADER_STYLE,
-  alignment: { vertical: "middle", horizontal: "center" }
-};
-var SECONDARY_LABEL_STYLE = {
-  font: { bold: true, color: { argb: "FF1F1F1F" } },
-  fill: { type: "pattern", pattern: "solid", fgColor: { argb: "FFD9E2F3" } },
-  alignment: { vertical: "top" },
-  border: {
-    top: { style: "thin" },
-    left: { style: "thin" },
-    bottom: { style: "thin" },
-    right: { style: "thin" }
-  }
-};
-var LABEL_STYLE = {
-  font: { bold: true, color: { argb: "FF1F1F1F" } },
-  fill: { type: "pattern", pattern: "solid", fgColor: { argb: "FFF2F5FB" } },
-  alignment: { vertical: "top" },
-  border: {
-    top: { style: "thin" },
-    left: { style: "thin" },
-    bottom: { style: "thin" },
-    right: { style: "thin" }
-  }
-};
-var PRIMARY_HEADER_STYLE = {
-  font: { bold: true, color: { argb: "FFFFFFFF" } },
-  fill: { type: "pattern", pattern: "solid", fgColor: { argb: "FF4472C4" } },
-  alignment: { vertical: "middle", horizontal: "center" },
-  border: {
-    top: { style: "thin" },
-    left: { style: "thin" },
-    bottom: { style: "thin" },
-    right: { style: "thin" }
-  }
-};
-var PRIMARY_LABEL_STYLE = {
-  font: { bold: true, color: { argb: "FFFFFFFF" } },
-  fill: { type: "pattern", pattern: "solid", fgColor: { argb: "FF4472C4" } },
-  alignment: { vertical: "top" },
-  border: {
-    top: { style: "thin" },
-    left: { style: "thin" },
-    bottom: { style: "thin" },
-    right: { style: "thin" }
-  }
-};
-var PRIMARY_LABEL_CENTER_STYLE = {
-  ...PRIMARY_LABEL_STYLE,
-  alignment: { vertical: "middle", horizontal: "center" }
-};
-var VALUE_STYLE = {
-  alignment: { vertical: "top", wrapText: true },
-  border: {
-    top: { style: "thin" },
-    left: { style: "thin" },
-    bottom: { style: "thin" },
-    right: { style: "thin" }
-  }
-};
-var CELL_STYLE = {
-  alignment: { vertical: "top", wrapText: true },
-  border: {
-    top: { style: "thin" },
-    left: { style: "thin" },
-    bottom: { style: "thin" },
-    right: { style: "thin" }
-  }
-};
-var THICK_BORDER = {
-  top: { style: "medium" },
-  left: { style: "medium" },
-  bottom: { style: "medium" },
-  right: { style: "medium" }
-};
-function createWorkbook(data) {
-  const workbook = new import_exceljs.default.Workbook;
-  workbook.creator = "otd - OpenAPI To Document";
-  workbook.created = new Date;
-  createOverviewSheet(workbook, data);
-  if (data.securitySchemes.length > 0) {
-    createAuthSheet(workbook, data.securitySchemes);
-  }
-  createEndpointsSheet(workbook, data.endpoints);
-  createTagSheets(workbook, data);
-  return workbook;
-}
-function createOverviewSheet(workbook, data) {
-  const sheet = workbook.addWorksheet("개요");
-  sheet.columns = [
-    { width: 3 },
-    { width: 15 },
-    { width: 100 }
-  ];
-  sheet.getCell("B2").value = "속성";
-  sheet.getCell("C2").value = "값";
-  applyStyle(sheet.getCell("B2"), PRIMARY_HEADER_STYLE);
-  applyStyle(sheet.getCell("C2"), PRIMARY_HEADER_STYLE);
-  const rows = [
-    ["제목", data.meta.title],
-    ["버전", data.meta.version],
-    ["서버", formatServers(data.meta.servers)],
-    ["설명", data.meta.description]
-  ];
-  rows.forEach((row, index) => {
-    const rowNum = index + 3;
-    sheet.getCell(`B${rowNum}`).value = row[0];
-    sheet.getCell(`C${rowNum}`).value = row[1];
-    applyStyle(sheet.getCell(`B${rowNum}`), PRIMARY_LABEL_STYLE);
-    applyStyle(sheet.getCell(`C${rowNum}`), VALUE_STYLE);
-  });
-  const endRow = 2 + rows.length;
-  applyBlockOutline(sheet, 2, endRow, "B", "C");
-}
-function formatServers(servers) {
-  return servers.map((s) => s.description ? `${s.url} - ${s.description}` : s.url).join(`
-`);
-}
-function createAuthSheet(workbook, schemes) {
-  const sheet = workbook.addWorksheet("인증");
-  sheet.columns = [
-    { width: 3 },
-    { width: 15 },
-    { width: 40 }
-  ];
-  let currentRow = 2;
-  if (schemes.length === 0) {
-    sheet.getCell(`B${currentRow}`).value = "정의된 인증 스키마가 없습니다.";
-    applyBlockOutline(sheet, currentRow, currentRow, "B", "C");
-    return;
-  }
-  for (const scheme of schemes) {
-    const blockStartRow = currentRow;
-    sheet.getCell(`B${currentRow}`).value = scheme.name;
-    applyStyle(sheet.getCell(`B${currentRow}`), SECTION_HEADER_STYLE);
-    sheet.mergeCells(`B${currentRow}:C${currentRow}`);
-    currentRow++;
-    const details = [["유형", formatSecurityType(scheme.type)]];
-    if (scheme.in)
-      details.push(["위치", scheme.in]);
-    if (scheme.parameterName)
-      details.push(["파라미터명", scheme.parameterName]);
-    if (scheme.scheme)
-      details.push(["스키마", scheme.scheme]);
-    if (scheme.bearerFormat)
-      details.push(["Bearer 형식", scheme.bearerFormat]);
-    if (scheme.description)
-      details.push(["설명", scheme.description]);
-    for (const [label, value] of details) {
-      sheet.getCell(`B${currentRow}`).value = label;
-      sheet.getCell(`C${currentRow}`).value = value;
-      applyStyle(sheet.getCell(`B${currentRow}`), LABEL_STYLE);
-      applyStyle(sheet.getCell(`C${currentRow}`), VALUE_STYLE);
-      currentRow++;
-    }
-    const blockEndRow = currentRow - 1;
-    applyBlockOutline(sheet, blockStartRow, blockEndRow, "B", "C");
-    currentRow += 2;
-  }
-}
-function formatSecurityType(type) {
-  const typeMap = {
-    apiKey: "API 키",
-    http: "HTTP 인증",
-    oauth2: "OAuth 2.0",
-    openIdConnect: "OpenID Connect"
-  };
-  return typeMap[type] ?? type;
-}
-function createEndpointsSheet(workbook, endpoints) {
-  const sheet = workbook.addWorksheet("API 항목");
-  sheet.columns = [
-    { width: 3 },
-    { width: 10 },
-    { width: 35 },
-    { width: 50 }
-  ];
-  sheet.getCell("B2").value = "메서드";
-  sheet.getCell("C2").value = "경로";
-  sheet.getCell("D2").value = "요약";
-  for (const cell of ["B2", "C2", "D2"]) {
-    applyStyle(sheet.getCell(cell), PRIMARY_HEADER_STYLE);
-  }
-  let rowNum = 3;
-  for (const endpoint of endpoints) {
-    sheet.getCell(`B${rowNum}`).value = endpoint.method;
-    sheet.getCell(`C${rowNum}`).value = endpoint.path;
-    sheet.getCell(`D${rowNum}`).value = endpoint.summary;
-    applyStyle(sheet.getCell(`C${rowNum}`), CELL_STYLE);
-    applyStyle(sheet.getCell(`D${rowNum}`), CELL_STYLE);
-    applyMethodColor(sheet.getCell(`B${rowNum}`), endpoint.method);
-    rowNum++;
-  }
-  const startRow = 2;
-  const endRow = rowNum - 1;
-  if (endRow >= startRow) {
-    applyBlockOutline(sheet, startRow, endRow, "B", "D");
-  }
-}
-function applyMethodColor(cell, method) {
-  const colors = {
-    GET: "FF28A745",
-    POST: "FF007BFF",
-    PUT: "FFFFC107",
-    DELETE: "FFDC3545",
-    PATCH: "FF6F42C1"
-  };
-  const color = colors[method] ?? "FF6C757D";
-  cell.font = { bold: true, color: { argb: "FFFFFFFF" } };
-  cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: color } };
-  cell.alignment = { horizontal: "center" };
-  cell.border = {
-    top: { style: "thin" },
-    left: { style: "thin" },
-    bottom: { style: "thin" },
-    right: { style: "thin" }
-  };
-}
-function buildTagDescriptions(tags) {
-  const descriptions = new Map;
-  for (const tag of tags) {
-    if (tag.description) {
-      descriptions.set(tag.name, tag.description);
-    }
-  }
-  return descriptions;
-}
-function createTagSheets(workbook, data) {
-  const tagDescriptions = buildTagDescriptions(data.tags);
-  const tagGroups = new Map;
-  for (const endpoint of data.endpoints) {
-    const tags = endpoint.tags.length > 0 ? endpoint.tags : ["기타"];
-    for (const tag of tags) {
-      const group = tagGroups.get(tag) ?? [];
-      group.push(endpoint);
-      tagGroups.set(tag, group);
-    }
-  }
-  const usedNames = new Set;
-  for (const ws of workbook.worksheets) {
-    usedNames.add(ws.name.toLowerCase());
-  }
-  for (const [tagName, endpoints] of tagGroups) {
-    const rawDisplayName = tagDescriptions.get(tagName) ?? tagName;
-    const displayName = rawDisplayName.toUpperCase().endsWith("API") ? rawDisplayName : `${rawDisplayName} API`;
-    const sheetName = sanitizeSheetName(displayName, usedNames);
-    const sheet = workbook.addWorksheet(sheetName);
-    sheet.columns = [
-      { width: 3 },
-      { width: 15 },
-      { width: 20 },
-      { width: 12 },
-      { width: 8 },
-      { width: 40 },
-      { width: 25 }
-    ];
-    let currentRow = 2;
-    for (const endpoint of endpoints) {
-      currentRow = writeEndpointDetail(sheet, endpoint, data, currentRow);
-      currentRow += 3;
-    }
-  }
-}
-function writeEndpointDetail(sheet, endpoint, data, startRow) {
-  let row = startRow;
-  row = writeEndpointHeader(sheet, endpoint, row);
-  row = writeEndpointMetaRows(sheet, endpoint, data, row);
-  row = writeEndpointParametersSection(sheet, endpoint.parameters, row);
-  row = writeEndpointRequestBodiesSection(sheet, endpoint.requestBodies, row);
-  row = applyRequestResponseMargin(row, endpoint.requestBodies, endpoint.responses);
-  row = writeEndpointResponsesSection(sheet, endpoint.responses, row);
-  applyBlockOutline(sheet, startRow, row - 1, "B", "G");
-  return row;
-}
-function writeEndpointHeader(sheet, endpoint, startRow) {
-  const row = startRow;
-  sheet.getCell(`B${row}`).value = "메서드";
-  sheet.getCell(`C${row}`).value = endpoint.method;
-  sheet.getCell(`D${row}`).value = "엔드포인트";
-  sheet.getCell(`E${row}`).value = endpoint.path;
-  applyStyle(sheet.getCell(`B${row}`), PRIMARY_LABEL_CENTER_STYLE);
-  applyStyle(sheet.getCell(`C${row}`), VALUE_STYLE);
-  applyStyle(sheet.getCell(`D${row}`), PRIMARY_LABEL_CENTER_STYLE);
-  applyStyle(sheet.getCell(`E${row}`), VALUE_STYLE);
-  sheet.mergeCells(`E${row}:G${row}`);
-  return row + 1;
-}
-function writeEndpointMetaRows(sheet, endpoint, data, startRow) {
-  let row = startRow;
-  const writeMergedRow = (label, value) => {
-    sheet.getCell(`B${row}`).value = label;
-    sheet.getCell(`C${row}`).value = value;
-    applyStyle(sheet.getCell(`B${row}`), PRIMARY_LABEL_CENTER_STYLE);
-    applyStyle(sheet.getCell(`C${row}`), VALUE_STYLE);
-    sheet.mergeCells(`C${row}:G${row}`);
-    row++;
-  };
-  if (endpoint.summary) {
-    writeMergedRow("요약", endpoint.summary);
-  }
-  if (endpoint.description) {
-    writeMergedRow("설명", endpoint.description);
-  }
-  const serverRows = resolveServerRows(data.meta.servers, endpoint.path);
-  for (const serverRow of serverRows) {
-    writeMergedRow(serverRow.label, serverRow.value);
-  }
-  return row;
-}
-function writeEndpointParametersSection(sheet, parameters, startRow) {
-  if (parameters.length === 0) {
-    return startRow;
-  }
-  const [paramRow, _sectionCount] = writeParametersSections(sheet, parameters, startRow);
-  return paramRow + 3;
-}
-function writeEndpointRequestBodiesSection(sheet, requestBodies, startRow) {
-  let row = startRow;
-  for (const [index, requestBody] of requestBodies.entries()) {
-    row = writeRequestBodySection(sheet, requestBody, row);
-    if (requestBody.properties.length > 0) {
-      row += 3;
-    }
-    if (requestBody.samples.length > 0) {
-      for (const sample of requestBody.samples) {
-        const title = formatSampleTitle("요청 예시", sample);
-        row = writeSampleSection(sheet, title, sample.value, row);
-      }
-    } else if (index < requestBodies.length - 1) {
-      row += 3;
-    }
-  }
-  return row;
-}
-function applyRequestResponseMargin(row, requestBodies, responses) {
-  if (requestBodies.length === 0 || responses.length === 0) {
-    return row;
-  }
-  const lastRequestBody = requestBodies[requestBodies.length - 1];
-  if (lastRequestBody && lastRequestBody.samples.length === 0) {
-    return row + 3;
-  }
-  return row;
-}
-function writeEndpointResponsesSection(sheet, responses, startRow) {
-  let row = startRow;
-  for (const [index, response] of responses.entries()) {
-    row = writeResponseSection(sheet, response, row);
-    if (response.properties.length > 0) {
-      row += 3;
-    }
-    if (response.samples.length > 0) {
-      for (const sample of response.samples) {
-        const baseTitle = `응답 ${response.statusCode} 예시`;
-        const title = formatSampleTitle(baseTitle, sample);
-        row = writeSampleSection(sheet, title, sample.value, row);
-      }
-    } else if (index < responses.length - 1) {
-      row += 3;
-    }
-  }
-  return row;
-}
-function writeParametersSections(sheet, parameters, startRow) {
-  const grouped = new Map;
-  for (const param of parameters) {
-    const group = grouped.get(param.in) ?? [];
-    group.push(param);
-    grouped.set(param.in, group);
-  }
-  let row = startRow;
-  let sectionCount = 0;
-  for (const paramType of PARAMETER_TYPE_ORDER) {
-    const params = grouped.get(paramType);
-    if (!params || params.length === 0)
-      continue;
-    if (sectionCount > 0) {
-      row += 3;
-    }
-    row = writeSingleParameterSection(sheet, paramType, params, row);
-    sectionCount++;
-  }
-  for (const [paramType, params] of grouped) {
-    if (PARAMETER_TYPE_ORDER.includes(paramType))
-      continue;
-    if (params.length === 0)
-      continue;
-    if (sectionCount > 0) {
-      row += 3;
-    }
-    row = writeSingleParameterSection(sheet, paramType, params, row);
-    sectionCount++;
-  }
-  return [row, sectionCount];
-}
-function writeSingleParameterSection(sheet, paramType, parameters, startRow) {
-  let row = startRow;
-  const sectionTitle = PARAMETER_TYPE_LABELS[paramType] ?? `${paramType} 파라미터`;
-  sheet.getCell(`B${row}`).value = sectionTitle;
-  applyStyle(sheet.getCell(`B${row}`), SUBTITLE_STYLE);
-  sheet.mergeCells(`B${row}:G${row}`);
-  row++;
-  const headers = ["이름", "타입", "형식", "필수", "설명", "예시"];
-  ["B", "C", "D", "E", "F", "G"].forEach((col, i) => {
-    sheet.getCell(`${col}${row}`).value = headers[i];
-    applyStyle(sheet.getCell(`${col}${row}`), HEADER_STYLE);
-  });
-  row++;
-  for (const param of parameters) {
-    sheet.getCell(`B${row}`).value = param.name;
-    sheet.getCell(`C${row}`).value = param.type;
-    sheet.getCell(`D${row}`).value = param.format ?? "";
-    sheet.getCell(`E${row}`).value = param.required ? "O" : "";
-    sheet.getCell(`F${row}`).value = param.description ?? "";
-    sheet.getCell(`G${row}`).value = param.example ?? "";
-    for (const col of ["B", "C", "D", "E", "F", "G"]) {
-      applyStyle(sheet.getCell(`${col}${row}`), CELL_STYLE);
-    }
-    sheet.getCell(`E${row}`).alignment = {
-      horizontal: "center",
-      vertical: "middle"
-    };
-    row++;
-  }
-  return row;
-}
-function writeRequestBodySection(sheet, requestBody, startRow) {
-  let row = startRow;
-  sheet.getCell(`B${row}`).value = `요청 바디 (${requestBody.contentType})`;
-  applyStyle(sheet.getCell(`B${row}`), SUBTITLE_STYLE);
-  sheet.mergeCells(`B${row}:G${row}`);
-  row++;
-  if (requestBody.properties.length === 0) {
-    const isFile = isFileContentType(requestBody.contentType);
-    sheet.getCell(`B${row}`).value = isFile ? "(첨부파일)" : "(스키마 없음)";
-    applyStyle(sheet.getCell(`B${row}`), CELL_STYLE);
-    sheet.mergeCells(`B${row}:G${row}`);
-    return row + 1;
-  }
-  const headers = ["속성명", "타입", "형식", "필수", "설명"];
-  ["B", "C", "D", "E", "F"].forEach((col, i) => {
-    sheet.getCell(`${col}${row}`).value = headers[i];
-    applyStyle(sheet.getCell(`${col}${row}`), HEADER_STYLE);
-  });
-  applyStyle(sheet.getCell(`G${row}`), HEADER_STYLE);
-  row++;
-  row = writePropertiesRows(sheet, requestBody.properties, row, 0);
-  return row;
-}
-function writeResponseSection(sheet, response, startRow) {
-  let row = startRow;
-  sheet.getCell(`B${row}`).value = `응답 ${response.statusCode}`;
-  applyStyle(sheet.getCell(`B${row}`), SUBTITLE_STYLE);
-  sheet.mergeCells(`B${row}:G${row}`);
-  row++;
-  const writeMetaRow = (label, value) => {
-    if (!value)
-      return;
-    sheet.getCell(`B${row}`).value = label;
-    sheet.getCell(`C${row}`).value = value;
-    applyStyle(sheet.getCell(`B${row}`), SECONDARY_LABEL_STYLE);
-    applyStyle(sheet.getCell(`C${row}`), VALUE_STYLE);
-    sheet.mergeCells(`C${row}:G${row}`);
-    row++;
-  };
-  writeMetaRow("설명", response.description);
-  writeMetaRow("지원 형식", response.contentType);
-  if (response.properties.length === 0) {
-    return row;
-  }
-  const headers = ["속성명", "타입", "형식", "필수", "설명"];
-  ["B", "C", "D", "E", "F"].forEach((col, i) => {
-    sheet.getCell(`${col}${row}`).value = headers[i];
-    applyStyle(sheet.getCell(`${col}${row}`), HEADER_STYLE);
-  });
-  applyStyle(sheet.getCell(`G${row}`), HEADER_STYLE);
-  row++;
-  row = writePropertiesRows(sheet, response.properties, row, 0);
-  return row;
-}
-function writePropertiesRows(sheet, properties, startRow, depth) {
-  let row = startRow;
-  const indent = "  ".repeat(depth);
-  for (const prop of properties) {
-    sheet.getCell(`B${row}`).value = depth > 0 ? `${indent}${prop.name}` : prop.name;
-    sheet.getCell(`C${row}`).value = prop.type;
-    sheet.getCell(`D${row}`).value = prop.format ?? "";
-    sheet.getCell(`E${row}`).value = prop.required ? "O" : "";
-    sheet.getCell(`F${row}`).value = prop.description ?? "";
-    for (const col of ["B", "C", "D", "E", "F", "G"]) {
-      applyStyle(sheet.getCell(`${col}${row}`), CELL_STYLE);
-    }
-    const requiredCell = sheet.getCell(`E${row}`);
-    requiredCell.alignment = {
-      ...CELL_STYLE.alignment ?? {},
-      ...requiredCell.alignment,
-      horizontal: "center",
-      vertical: "middle"
-    };
-    row++;
-    if (prop.children && prop.children.length > 0) {
-      row = writePropertiesRows(sheet, prop.children, row, depth + 1);
-    }
-  }
-  return row;
-}
-function writeSampleSection(sheet, title, sample, startRow) {
-  let row = startRow;
-  sheet.getCell(`B${row}`).value = title;
-  applyStyle(sheet.getCell(`B${row}`), HEADER_STYLE);
-  sheet.mergeCells(`B${row}:G${row}`);
-  row++;
-  const sampleCell = sheet.getCell(`B${row}`);
-  sampleCell.value = sample;
-  applyStyle(sampleCell, CELL_STYLE);
-  sampleCell.alignment = { vertical: "top", wrapText: true };
-  sheet.mergeCells(`B${row}:G${row}`);
-  const lineCount = sample.split(`
-`).length;
-  sheet.getRow(row).height = Math.max(20, lineCount * 18 + 5);
-  row++;
-  return row;
-}
-function applyStyle(cell, style) {
-  if (style.font)
-    cell.font = style.font;
-  if (style.fill)
-    cell.fill = style.fill;
-  if (style.alignment)
-    cell.alignment = style.alignment;
-  if (style.border)
-    cell.border = style.border;
-}
-function resolveServerRows(servers, endpointPath) {
-  if (servers.length === 0) {
-    return [];
-  }
-  const normalized = servers.map((server) => ({
-    ...server,
-    endpointUrl: buildEndpointUrl(server.url, endpointPath),
-    descriptor: `${server.description ?? ""} ${server.url}`.toLowerCase()
-  }));
-  const devKeywords = [
-    "dev",
-    "development",
-    "staging",
-    "local",
-    "localhost",
-    "test",
-    "qa",
-    "sandbox",
-    "개발",
-    "스테이징",
-    "테스트"
-  ];
-  const prodKeywords = ["prod", "production", "live", "운영"];
-  const devIndex = findServerIndex(normalized, devKeywords);
-  const prodIndex = findServerIndex(normalized, prodKeywords);
-  const used = new Set;
-  const rows = [];
-  const resolvedDevIndex = devIndex >= 0 ? devIndex : 0;
-  const devServer = normalized[resolvedDevIndex];
-  if (resolvedDevIndex >= 0 && devServer) {
-    rows.push({ label: "개발 서버", value: devServer.endpointUrl });
-    used.add(resolvedDevIndex);
-  }
-  let resolvedProdIndex = prodIndex;
-  if (resolvedProdIndex < 0) {
-    resolvedProdIndex = normalized.findIndex((_, index) => !used.has(index));
-  }
-  const prodServer = normalized[resolvedProdIndex];
-  if (resolvedProdIndex >= 0 && prodServer) {
-    rows.push({ label: "운영 서버", value: prodServer.endpointUrl });
-    used.add(resolvedProdIndex);
-  }
-  const extras = normalized.filter((_, index) => !used.has(index));
-  extras.forEach((server, index) => {
-    const label = server.description ? `추가 서버 (${server.description})` : `추가 서버 ${index + 1}`;
-    rows.push({ label, value: server.endpointUrl });
-  });
-  return rows;
-}
-function findServerIndex(servers, keywords) {
-  return servers.findIndex((server) => keywords.some((keyword) => server.descriptor.includes(keyword)));
-}
-function applyBlockOutline(sheet, startRow, endRow, startCol, endCol) {
-  const columns = buildColumnRange(startCol, endCol);
-  if (columns.length === 0) {
-    return;
-  }
-  const leftCol = columns[0];
-  const rightCol = columns[columns.length - 1];
-  if (!leftCol || !rightCol) {
-    return;
-  }
-  for (let r = startRow;r <= endRow; r++) {
-    applyBlockOutlineRow(sheet, columns, r, startRow, endRow, leftCol, rightCol);
-  }
-}
-function applyBlockOutlineRow(sheet, columns, row, startRow, endRow, leftCol, rightCol) {
-  const isTopRow = row === startRow;
-  const isBottomRow = row === endRow;
-  if (columns.length === 1) {
-    const cell = getMasterCell(sheet, `${leftCol}${row}`);
-    cell.border = buildRowBorder(isTopRow, isBottomRow, THICK_BORDER.left, THICK_BORDER.right);
-    return;
-  }
-  const leftMaster = getMasterCell(sheet, `${leftCol}${row}`);
-  const rightMaster = getMasterCell(sheet, `${rightCol}${row}`);
-  if (leftMaster.address === rightMaster.address) {
-    leftMaster.border = buildRowBorder(isTopRow, isBottomRow, THICK_BORDER.left, THICK_BORDER.right);
-    return;
-  }
-  leftMaster.border = buildRowBorder(isTopRow, isBottomRow, THICK_BORDER.left, {
-    style: "thin"
-  });
-  rightMaster.border = buildRowBorder(isTopRow, isBottomRow, { style: "thin" }, THICK_BORDER.right);
-  applyMiddleCellBorders(sheet, columns, row, isTopRow, isBottomRow, leftMaster, rightMaster);
-}
-function applyMiddleCellBorders(sheet, columns, row, isTopRow, isBottomRow, leftMaster, rightMaster) {
-  const skipMasters = new Set([leftMaster.address, rightMaster.address]);
-  const processedMasters = new Set;
-  for (let c = 1;c < columns.length - 1; c++) {
-    const col = columns[c];
-    const master = getMasterCell(sheet, `${col}${row}`);
-    if (skipMasters.has(master.address) || processedMasters.has(master.address)) {
-      continue;
-    }
-    master.border = buildRowBorder(isTopRow, isBottomRow, { style: "thin" }, { style: "thin" });
-    processedMasters.add(master.address);
-  }
-}
-function buildRowBorder(isTopRow, isBottomRow, left, right) {
-  return {
-    top: isTopRow ? THICK_BORDER.top ?? { style: "thin" } : { style: "thin" },
-    left: left ?? { style: "thin" },
-    bottom: isBottomRow ? THICK_BORDER.bottom ?? { style: "thin" } : { style: "thin" },
-    right: right ?? { style: "thin" }
-  };
-}
-function getMasterCell(sheet, address) {
-  const cell = sheet.getCell(address);
-  if (!cell.isMerged || !cell.master) {
-    return cell;
-  }
-  return cell.master;
-}
-function buildColumnRange(startCol, endCol) {
-  const start = columnToNumber(startCol);
-  const end = columnToNumber(endCol);
-  if (start === 0 || end === 0) {
-    return [];
-  }
-  const columns = [];
-  const step = start <= end ? 1 : -1;
-  for (let i = start;step > 0 ? i <= end : i >= end; i += step) {
-    columns.push(numberToColumn(i));
-  }
-  return columns;
-}
-function columnToNumber(column) {
-  let num = 0;
-  const normalized = column.toUpperCase();
-  for (let i = 0;i < normalized.length; i++) {
-    const code = normalized.charCodeAt(i);
-    if (code < 65 || code > 90) {
-      continue;
-    }
-    num = num * 26 + (code - 64);
-  }
-  return num;
-}
-function numberToColumn(columnNumber) {
-  let num = columnNumber;
-  let col = "";
-  while (num > 0) {
-    const remainder = (num - 1) % 26;
-    col = String.fromCharCode(65 + remainder) + col;
-    num = Math.floor((num - 1) / 26);
-  }
-  return col || "A";
-}
 
-// src/static/openapi-preview.ts
-function renderPreview(data, container) {
-  const tagGroups = buildTagGroups(data);
-  const tabs = [
-    { label: "개요", content: buildOverviewContent(data) },
-    ...data.securitySchemes.length > 0 ? [{ label: "인증", content: buildAuthContent(data.securitySchemes) }] : [],
-    { label: "API 항목", content: buildEndpointsContent(data.endpoints) },
-    ...Array.from(tagGroups.entries()).map(([tag, endpoints]) => ({
-      label: `${getTagDisplayName(tag, data)} API`,
-      content: buildTagContent(endpoints, data)
-    }))
-  ];
-  const tabNav = tabs.map((tab, i) => `<button class="preview-tab-btn${i === 0 ? " active" : ""}" data-panel="${i}">${escapeHtml(tab.label)}</button>`).join("");
-  const panels = tabs.map((tab, i) => `<div class="preview-panel${i === 0 ? " active" : ""}" id="preview-panel-${i}">${tab.content}</div>`).join("");
-  container.hidden = false;
-  container.innerHTML = `<h2>미리 보기</h2><nav class="preview-tabs">${tabNav}</nav><div class="preview-panels">${panels}</div>`;
-  const buttons = Array.from(container.querySelectorAll(".preview-tab-btn"));
-  const panelDivs = Array.from(container.querySelectorAll(".preview-panel"));
-  for (const btn of buttons) {
-    btn.addEventListener("click", () => {
-      const panelIdx = btn.dataset.panel;
-      for (const b of buttons)
-        b.classList.toggle("active", b === btn);
-      for (const p of panelDivs)
-        p.classList.toggle("active", p.id === `preview-panel-${panelIdx}`);
-    });
-  }
-}
-function buildTagGroups(data) {
+// src/utils/layout.ts
+function tagSheets(data) {
+  const descriptions = new Map(data.tags.filter((t) => t.description).map((t) => [t.name, t.description]));
   const groups = new Map;
   for (const endpoint of data.endpoints) {
-    const tags = endpoint.tags.length > 0 ? endpoint.tags : ["기타"];
-    for (const tag of tags) {
+    for (const tag of endpoint.tags.length ? endpoint.tags : ["기타"]) {
       const group = groups.get(tag) ?? [];
       group.push(endpoint);
       groups.set(tag, group);
     }
   }
-  return groups;
+  const used = new Set(["개요", "api 항목"]);
+  if (data.securitySchemes.length)
+    used.add("인증");
+  return Array.from(groups, ([tag, endpoints]) => {
+    const title = descriptions.get(tag) ?? tag;
+    return {
+      name: sanitizeSheetName(/api$/i.test(title) ? title : `${title} API`, used),
+      endpoints
+    };
+  });
 }
-function getTagDisplayName(tagName, data) {
-  const tag = data.tags.find((t) => t.name === tagName);
-  const displayName = tag?.description ?? tagName;
-  if (displayName.toUpperCase().endsWith(" API")) {
-    return displayName.slice(0, -4);
+function parameterGroups(parameters) {
+  const groups = new Map(PARAMETER_TYPE_ORDER.map((type) => [type, []]));
+  for (const param of parameters) {
+    const group = groups.get(param.in) ?? [];
+    group.push(param);
+    groups.set(param.in, group);
   }
-  return displayName;
+  return [...groups].filter(([, params]) => params.length).map(([type, params]) => ({
+    title: PARAMETER_TYPE_LABELS[type] ?? `${type} 파라미터`,
+    params
+  }));
 }
-function buildOverviewContent(data) {
-  const servers = data.meta.servers.map((s) => s.description ? `${escapeHtml(s.url)} — ${escapeHtml(s.description)}` : escapeHtml(s.url)).join("<br>");
-  const rows = [
-    ["제목", escapeHtml(data.meta.title)],
-    ["버전", escapeHtml(data.meta.version)],
-    ["서버", servers || "(없음)"],
-    ["설명", escapeHtml(data.meta.description) || "(없음)"]
-  ];
-  const rowsHtml = rows.map(([label, value]) => `<tr><th>${label}</th><td>${value}</td></tr>`).join("");
-  return `<table class="preview-table"><thead><tr><th>속성</th><th>값</th></tr></thead><tbody>${rowsHtml}</tbody></table>`;
-}
-function buildAuthContent(schemes) {
-  if (schemes.length === 0) {
-    return "<p>정의된 인증 스키마가 없습니다.</p>";
+function bodySection(body) {
+  const response = "statusCode" in body;
+  const label = response ? `응답 ${body.statusCode}` : "요청";
+  const title = response ? label : `요청 바디 (${body.contentType})`;
+  const rows = [];
+  let note = "";
+  if (response) {
+    if (body.description)
+      rows.push(["설명", body.description]);
+    if (body.contentType)
+      rows.push(["지원 형식", body.contentType]);
+  } else if (!body.properties.length) {
+    note = isFileContentType(body.contentType) ? "(첨부파일)" : "(스키마 없음)";
   }
-  return schemes.map((scheme) => buildAuthSchemeBlock(scheme)).join("");
+  const samples = body.samples.map((sample) => ({
+    title: formatSampleTitle(`${label} 예시`, sample),
+    value: sample.value
+  }));
+  return { title, rows, note, samples };
 }
-function buildAuthSchemeBlock(scheme) {
-  const typeLabels = {
+function securityRows(scheme) {
+  const labels = {
     apiKey: "API 키",
     http: "HTTP 인증",
     oauth2: "OAuth 2.0",
     openIdConnect: "OpenID Connect"
   };
-  const details = [["유형", typeLabels[scheme.type] ?? scheme.type]];
+  const rows = [["유형", labels[scheme.type] ?? scheme.type]];
   if (scheme.in)
-    details.push(["위치", scheme.in]);
+    rows.push(["위치", scheme.in]);
   if (scheme.parameterName)
-    details.push(["파라미터명", scheme.parameterName]);
+    rows.push(["파라미터명", scheme.parameterName]);
   if (scheme.scheme)
-    details.push(["스키마", scheme.scheme]);
+    rows.push(["스키마", scheme.scheme]);
   if (scheme.bearerFormat)
-    details.push(["Bearer 형식", scheme.bearerFormat]);
+    rows.push(["Bearer 형식", scheme.bearerFormat]);
   if (scheme.description)
-    details.push(["설명", scheme.description]);
-  const rowsHtml = details.map(([label, value]) => `<tr><th>${escapeHtml(label)}</th><td>${escapeHtml(value)}</td></tr>`).join("");
-  return `<div class="endpoint-block"><div class="section-title">${escapeHtml(scheme.name)}</div><table class="preview-table"><tbody>${rowsHtml}</tbody></table></div>`;
-}
-function buildEndpointsContent(endpoints) {
-  if (endpoints.length === 0) {
-    return "<p>정의된 API 항목이 없습니다.</p>";
-  }
-  const rowsHtml = endpoints.map((ep) => `<tr><td><span class="method-badge method-${ep.method.toLowerCase()}">${ep.method}</span></td><td>${escapeHtml(ep.path)}</td><td>${escapeHtml(ep.summary)}</td></tr>`).join("");
-  return `<table class="preview-table"><thead><tr><th>메서드</th><th>경로</th><th>요약</th></tr></thead><tbody>${rowsHtml}</tbody></table>`;
-}
-function buildTagContent(endpoints, data) {
-  return endpoints.map((ep) => buildEndpointBlock(ep, data)).join("");
-}
-function buildEndpointBlock(endpoint, data) {
-  const parts = [];
-  parts.push(`<div class="endpoint-header"><span class="method-badge method-${endpoint.method.toLowerCase()}">${endpoint.method}</span><span class="endpoint-path">${escapeHtml(endpoint.path)}</span></div>`);
-  const metaRows = [];
-  if (endpoint.summary)
-    metaRows.push(["요약", endpoint.summary]);
-  if (endpoint.description)
-    metaRows.push(["설명", endpoint.description]);
-  const serverRows = resolveServerRows2(data.meta.servers, endpoint.path);
-  for (const serverRow of serverRows) {
-    metaRows.push([serverRow.label, serverRow.value]);
-  }
-  if (metaRows.length > 0) {
-    const metaRowsHtml = metaRows.map(([label, value]) => `<tr><th>${escapeHtml(label)}</th><td>${escapeHtml(value)}</td></tr>`).join("");
-    parts.push(`<table class="preview-table endpoint-meta"><tbody>${metaRowsHtml}</tbody></table>`);
-  }
-  if (endpoint.parameters.length > 0) {
-    parts.push(buildParametersSectionHtml(endpoint.parameters));
-  }
-  for (const requestBody of endpoint.requestBodies) {
-    parts.push(buildRequestBodySectionHtml(requestBody));
-  }
-  for (const response of endpoint.responses) {
-    parts.push(buildResponseSectionHtml(response));
-  }
-  return `<div class="endpoint-block">${parts.join("")}</div>`;
-}
-function buildParametersSectionHtml(parameters) {
-  const grouped = new Map;
-  for (const param of parameters) {
-    const group = grouped.get(param.in) ?? [];
-    group.push(param);
-    grouped.set(param.in, group);
-  }
-  const sections = [];
-  for (const paramType of PARAMETER_TYPE_ORDER) {
-    const params = grouped.get(paramType);
-    if (!params || params.length === 0)
-      continue;
-    sections.push(buildSingleParameterSectionHtml(paramType, params));
-  }
-  for (const [paramType, params] of grouped) {
-    if (PARAMETER_TYPE_ORDER.includes(paramType))
-      continue;
-    if (params.length === 0)
-      continue;
-    sections.push(buildSingleParameterSectionHtml(paramType, params));
-  }
-  return sections.join("");
-}
-function buildSingleParameterSectionHtml(paramType, parameters) {
-  const title = PARAMETER_TYPE_LABELS[paramType] ?? `${paramType} 파라미터`;
-  const rowsHtml = parameters.map((p) => `<tr><td>${escapeHtml(p.name)}</td><td>${escapeHtml(p.type)}</td><td>${escapeHtml(p.format ?? "")}</td><td class="center">${p.required ? "O" : ""}</td><td>${escapeHtml(p.description ?? "")}</td><td>${escapeHtml(p.example ?? "")}</td></tr>`).join("");
-  return `<div class="subsection-title">${escapeHtml(title)}</div><table class="preview-table"><thead><tr><th>이름</th><th>타입</th><th>형식</th><th>필수</th><th>설명</th><th>예시</th></tr></thead><tbody>${rowsHtml}</tbody></table>`;
-}
-function buildRequestBodySectionHtml(requestBody) {
-  const title = `요청 바디 (${requestBody.contentType})`;
-  let content;
-  if (requestBody.properties.length === 0) {
-    const isFile = isFileContentType(requestBody.contentType);
-    content = `<p class="empty-note">${isFile ? "(첨부파일)" : "(스키마 없음)"}</p>`;
-  } else {
-    content = buildPropertiesTableHtml(requestBody.properties);
-  }
-  const samples = requestBody.samples.map((sample) => {
-    const sampleTitle = formatSampleTitle("요청 예시", sample);
-    return buildSampleSectionHtml(sampleTitle, sample.value);
-  }).join("");
-  return `<div class="subsection-title">${escapeHtml(title)}</div>${content}${samples}`;
-}
-function buildResponseSectionHtml(response) {
-  const title = `응답 ${response.statusCode}`;
-  const metaRows = [];
-  if (response.description)
-    metaRows.push(["설명", response.description]);
-  if (response.contentType)
-    metaRows.push(["지원 형식", response.contentType]);
-  let metaHtml = "";
-  if (metaRows.length > 0) {
-    const rowsHtml = metaRows.map(([label, value]) => `<tr><th>${escapeHtml(label)}</th><td>${escapeHtml(value)}</td></tr>`).join("");
-    metaHtml = `<table class="preview-table"><tbody>${rowsHtml}</tbody></table>`;
-  }
-  const propertiesHtml = response.properties.length > 0 ? buildPropertiesTableHtml(response.properties) : "";
-  const samples = response.samples.map((sample) => {
-    const baseTitle = `응답 ${response.statusCode} 예시`;
-    const sampleTitle = formatSampleTitle(baseTitle, sample);
-    return buildSampleSectionHtml(sampleTitle, sample.value);
-  }).join("");
-  return `<div class="subsection-title">${escapeHtml(title)}</div>${metaHtml}${propertiesHtml}${samples}`;
-}
-function buildPropertiesTableHtml(properties) {
-  const rowsHtml = buildPropertyRowsHtml(properties, 0);
-  return `<table class="preview-table"><thead><tr><th>속성명</th><th>타입</th><th>형식</th><th>필수</th><th>설명</th></tr></thead><tbody>${rowsHtml}</tbody></table>`;
-}
-function buildPropertyRowsHtml(properties, depth) {
-  return properties.map((prop) => {
-    const indent = "  ".repeat(depth * 2);
-    const nameHtml = depth > 0 ? `${indent}${escapeHtml(prop.name)}` : escapeHtml(prop.name);
-    const rowHtml = `<tr><td>${nameHtml}</td><td>${escapeHtml(prop.type)}</td><td>${escapeHtml(prop.format ?? "")}</td><td class="center">${prop.required ? "O" : ""}</td><td>${escapeHtml(prop.description ?? "")}</td></tr>`;
-    const childrenHtml = prop.children && prop.children.length > 0 ? buildPropertyRowsHtml(prop.children, depth + 1) : "";
-    return rowHtml + childrenHtml;
-  }).join("");
-}
-function buildSampleSectionHtml(title, value) {
-  return `<div class="sample-title">${escapeHtml(title)}</div><pre class="sample-code">${escapeHtml(value)}</pre>`;
-}
-function resolveServerRows2(servers, endpointPath) {
-  if (servers.length === 0)
-    return [];
-  const normalized = servers.map((server) => ({
-    ...server,
-    endpointUrl: buildEndpointUrl(server.url, endpointPath),
-    descriptor: `${server.description ?? ""} ${server.url}`.toLowerCase()
-  }));
-  const devKeywords = [
-    "dev",
-    "development",
-    "staging",
-    "local",
-    "localhost",
-    "test",
-    "qa",
-    "sandbox",
-    "개발",
-    "스테이징",
-    "테스트"
-  ];
-  const prodKeywords = ["prod", "production", "live", "운영"];
-  const devIndex = normalized.findIndex((s) => devKeywords.some((kw) => s.descriptor.includes(kw)));
-  const prodIndex = normalized.findIndex((s) => prodKeywords.some((kw) => s.descriptor.includes(kw)));
-  const used = new Set;
-  const rows = [];
-  const resolvedDevIndex = devIndex >= 0 ? devIndex : 0;
-  const devServer = normalized[resolvedDevIndex];
-  if (resolvedDevIndex >= 0 && devServer) {
-    rows.push({ label: "개발 서버", value: devServer.endpointUrl });
-    used.add(resolvedDevIndex);
-  }
-  let resolvedProdIndex = prodIndex;
-  if (resolvedProdIndex < 0) {
-    resolvedProdIndex = normalized.findIndex((_, i) => !used.has(i));
-  }
-  const prodServer = normalized[resolvedProdIndex];
-  if (resolvedProdIndex >= 0 && prodServer) {
-    rows.push({ label: "운영 서버", value: prodServer.endpointUrl });
-    used.add(resolvedProdIndex);
-  }
-  for (const [i, server] of normalized.entries()) {
-    if (used.has(i))
-      continue;
-    const extraIdx = rows.length - 1;
-    const label = server.description ? `추가 서버 (${server.description})` : `추가 서버 ${extraIdx}`;
-    rows.push({ label, value: server.endpointUrl });
-  }
+    rows.push(["설명", scheme.description]);
   return rows;
 }
-function escapeHtml(str) {
-  return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+function endpointRows(endpoint, { meta: { servers } }) {
+  const rows = [];
+  if (endpoint.summary)
+    rows.push(["요약", endpoint.summary]);
+  if (endpoint.description)
+    rows.push(["설명", endpoint.description]);
+  const descriptors = servers.map((s) => `${s.description ?? ""} ${s.url}`.toLowerCase());
+  const dev = Math.max(0, descriptors.findIndex((s) => /dev|staging|local|test|qa|sandbox|개발|스테이징|테스트/.test(s)));
+  const prod = descriptors.findIndex((s) => /prod|live|운영/.test(s));
+  const used = new Set;
+  function add(index, label) {
+    const server = servers[index];
+    if (server) {
+      rows.push([label, buildEndpointUrl(server.url, endpoint.path)]);
+      used.add(index);
+    }
+  }
+  add(dev, "개발 서버");
+  add(prod < 0 ? dev === 0 ? 1 : 0 : prod, "운영 서버");
+  let extra = 0;
+  servers.forEach(({ description }, index) => {
+    if (used.has(index))
+      return;
+    extra++;
+    add(index, description ? `추가 서버 (${description})` : `추가 서버 ${extra}`);
+  });
+  return rows;
+}
+
+// src/writer/xlsx-writer.ts
+var center = { vertical: "middle", horizontal: "center" };
+var value = { alignment: { vertical: "top", wrapText: true } };
+function border(edge) {
+  return { style: edge ? "medium" : "thin" };
+}
+function label(background, color, alignment) {
+  return {
+    font: { bold: true, color: { argb: color } },
+    fill: { type: "pattern", pattern: "solid", fgColor: { argb: background } },
+    alignment
+  };
+}
+var primary = label("FF4472C4", "FFFFFFFF", center);
+var header = label("FFD9E2F3", "FF1F1F1F", center);
+var secondary = { ...header, alignment: { vertical: "top" } };
+var section = { ...primary, font: { bold: true, size: 12, color: { argb: "FFFFFFFF" } } };
+var colors = {
+  GET: "FF28A745",
+  POST: "FF007BFF",
+  PUT: "FFFFC107",
+  DELETE: "FFDC3545",
+  PATCH: "FF6F42C1"
+};
+function createWorkbook(data) {
+  const book = new import_exceljs.default.Workbook;
+  book.creator = "otd - OpenAPI To Document";
+  book.created = new Date;
+  const overview = new Sheet(book, "개요", [3, 15, 100]);
+  overview.line(["속성", "값"], primary);
+  const { title, version, servers, description } = data.meta;
+  const urls = servers.map((s) => s.description ? `${s.url} - ${s.description}` : s.url).join(`
+`);
+  for (const pair of [
+    ["제목", title],
+    ["버전", version],
+    ["서버", urls],
+    ["설명", description]
+  ]) {
+    overview.line(pair, { ...primary, alignment: { vertical: "top" } }, value);
+  }
+  overview.outline(2);
+  if (data.securitySchemes.length) {
+    const auth = new Sheet(book, "인증", [3, 15, 40]);
+    for (const scheme of data.securitySchemes) {
+      const start = auth.row;
+      auth.line([scheme.name], { ...section, alignment: { vertical: "middle" } });
+      for (const pair of securityRows(scheme))
+        auth.line(pair, label("FFF2F5FB", "FF1F1F1F", { vertical: "top" }), value);
+      auth.outline(start);
+      auth.row += 2;
+    }
+  }
+  const list = new Sheet(book, "API 항목", [3, 10, 35, 50]);
+  list.line(["메서드", "경로", "요약"], primary);
+  for (const { method, path, summary } of data.endpoints) {
+    list.line([method, path, summary], label(colors[method] ?? "FF6C757D", "FFFFFFFF", { horizontal: "center" }), value);
+  }
+  list.outline(2);
+  for (const { name, endpoints } of tagSheets(data)) {
+    const sheet = new Sheet(book, name, [3, 15, 20, 12, 8, 40, 25]);
+    for (const endpoint of endpoints)
+      sheet.endpoint(endpoint, data);
+  }
+  return book;
+}
+
+class Sheet {
+  row = 2;
+  sheet;
+  last;
+  constructor(book, name, widths) {
+    this.sheet = book.addWorksheet(name);
+    this.sheet.columns = widths.map((width) => ({ width }));
+    this.last = widths.length;
+  }
+  line(values, first, rest = first) {
+    const row = this.sheet.getRow(this.row++);
+    values.forEach((text, i) => {
+      const cell = row.getCell(i + 2);
+      cell.value = text;
+      cell.style = { ...i ? rest : first };
+    });
+    const start = values.length + 1;
+    if (start < this.last)
+      this.merge(row.number, start);
+    return row;
+  }
+  merge(row, start) {
+    const sheet = this.sheet;
+    const index = sheet._merges;
+    if (!index || Object.getPrototypeOf(index) !== Object.prototype) {
+      sheet.mergeCells(row, start, row, this.last);
+      return;
+    }
+    sheet._merges = {};
+    try {
+      sheet.mergeCells(row, start, row, this.last);
+      Object.assign(index, sheet._merges);
+    } finally {
+      sheet._merges = index;
+    }
+  }
+  outline(start) {
+    for (let i = start;i < this.row; i++) {
+      const row = this.sheet.getRow(i);
+      const right = row.getCell(this.last).master;
+      for (let col = 2;col <= this.last; col++) {
+        const cell = row.getCell(col);
+        if (cell.master !== cell)
+          continue;
+        cell.border = {
+          top: border(i === start),
+          left: border(col === 2),
+          bottom: border(i === this.row - 1),
+          right: border(cell === right)
+        };
+      }
+    }
+  }
+  endpoint(endpoint, data) {
+    const start = this.row;
+    const row = this.line(["메서드", endpoint.method, "엔드포인트", endpoint.path], primary, value);
+    row.getCell(4).style = { ...primary };
+    for (const pair of endpointRows(endpoint, data))
+      this.line(pair, primary, value);
+    for (const { title, params } of parameterGroups(endpoint.parameters)) {
+      this.line([title], section);
+      this.line(["이름", "타입", "형식", "필수", "설명", "예시"], header);
+      for (const param of params)
+        this.field(param, 0, param.example ?? "");
+      this.row += 3;
+    }
+    const bodies = [...endpoint.requestBodies, ...endpoint.responses];
+    for (const [index, body] of bodies.entries()) {
+      this.body(body);
+      if (!body.samples.length && index < bodies.length - 1)
+        this.row += 3;
+    }
+    this.outline(start);
+    this.row += 3;
+  }
+  body(body) {
+    const { title, rows, note, samples } = bodySection(body);
+    this.line([title], section);
+    for (const pair of rows)
+      this.line(pair, secondary, value);
+    if (note)
+      this.line([note], value);
+    if (body.properties.length) {
+      this.line(["속성명", "타입", "형식", "필수", "설명", null], header);
+      for (const prop of body.properties)
+        this.field(prop, 0);
+      this.row += 3;
+    }
+    for (const sample of samples) {
+      this.line([sample.title], header);
+      this.line([sample.value], value).height = sample.value.split(`
+`).length * 18 + 5;
+    }
+  }
+  field(field, depth, example = null) {
+    const row = this.line([
+      "  ".repeat(depth) + field.name,
+      field.type,
+      field.format ?? "",
+      field.required ? "O" : "",
+      field.description ?? "",
+      example
+    ], value);
+    row.getCell(5).alignment = example === null ? { ...value.alignment, ...center } : center;
+    if ("children" in field && field.children)
+      for (const child of field.children)
+        this.field(child, depth + 1);
+  }
+}
+
+// src/static/openapi-preview.ts
+function element(tag, className = "", ...children) {
+  const node = document.createElement(tag);
+  if (className)
+    node.className = className;
+  node.append(...children);
+  return node;
+}
+function renderPreview(data, container) {
+  const nav = element("nav", "preview-tabs");
+  const panels = element("div", "preview-panels");
+  let active = [];
+  function tab(label) {
+    const index = nav.childElementCount;
+    const button = element("button", "preview-tab-btn", label);
+    const panel = element("div", "preview-panel");
+    button.dataset.panel = String(index);
+    panel.id = `preview-panel-${index}`;
+    function activate() {
+      for (const node of active)
+        node.classList.remove("active");
+      active = [button, panel];
+      for (const node of active)
+        node.classList.add("active");
+    }
+    button.addEventListener("click", activate);
+    nav.append(button);
+    panels.append(panel);
+    if (!index)
+      activate();
+    return panel;
+  }
+  tab("개요").append(overview(data.meta));
+  if (data.securitySchemes.length) {
+    const panel = tab("인증");
+    for (const scheme of data.securitySchemes) {
+      panel.append(element("div", "endpoint-block", element("div", "section-title", scheme.name), details(securityRows(scheme))));
+    }
+  }
+  const list = tab("API 항목");
+  if (!data.endpoints.length)
+    list.append(element("p", "", "정의된 API 항목이 없습니다."));
+  else {
+    const { table, body } = grid(["메서드", "경로", "요약"]);
+    for (const ep of data.endpoints) {
+      const row = body.insertRow();
+      for (const cell of [badge(ep.method), ep.path, ep.summary])
+        row.insertCell().append(cell);
+    }
+    list.append(table);
+  }
+  for (const { name, endpoints } of tagSheets(data)) {
+    const panel = tab(name);
+    for (const endpoint of endpoints)
+      panel.append(endpointBlock(endpoint, data));
+  }
+  container.replaceChildren(element("h2", "", "미리 보기"), nav, panels);
+  container.hidden = false;
+}
+function badge(method) {
+  return element("span", `method-badge method-${method.toLowerCase()}`, method);
+}
+function grid(headers = [], className = "preview-table") {
+  const table = element("table", className);
+  if (headers.length) {
+    const row = table.createTHead().insertRow();
+    for (const title of headers)
+      row.append(element("th", "", title));
+  }
+  return { table, body: table.createTBody() };
+}
+function details(rows, className = "preview-table", headers = []) {
+  const { table, body } = grid(headers, className);
+  for (const [label, value] of rows)
+    body.insertRow().append(element("th", "", label), element("td", "", value));
+  return table;
+}
+function overview({ title, version, servers, description }) {
+  const urls = document.createDocumentFragment();
+  for (const [index, server] of servers.entries()) {
+    if (index)
+      urls.append(element("br"));
+    urls.append(server.description ? `${server.url} — ${server.description}` : server.url);
+  }
+  const fields = [
+    ["제목", title],
+    ["버전", version],
+    ["서버", urls.hasChildNodes() ? urls : "(없음)"],
+    ["설명", description || "(없음)"]
+  ];
+  return details(fields, "preview-table", ["속성", "값"]);
+}
+function endpointBlock(endpoint, data) {
+  const block = element("div", "endpoint-block", element("div", "endpoint-header", badge(endpoint.method), element("span", "endpoint-path", endpoint.path)));
+  const meta = endpointRows(endpoint, data);
+  if (meta.length)
+    block.append(details(meta, "preview-table endpoint-meta"));
+  for (const { title, params } of parameterGroups(endpoint.parameters)) {
+    block.append(element("div", "subsection-title", title), fieldsTable(params, true));
+  }
+  for (const body of [...endpoint.requestBodies, ...endpoint.responses]) {
+    const { title, rows, note, samples } = bodySection(body);
+    block.append(element("div", "subsection-title", title));
+    if (rows.length)
+      block.append(details(rows));
+    if (note)
+      block.append(element("p", "empty-note", note));
+    if (body.properties.length)
+      block.append(fieldsTable(body.properties, false));
+    for (const sample of samples) {
+      block.append(element("div", "sample-title", sample.title), element("pre", "sample-code", sample.value));
+    }
+  }
+  return block;
+}
+function fieldsTable(fields, parameters) {
+  const headers = [parameters ? "이름" : "속성명", "타입", "형식", "필수", "설명"];
+  if (parameters)
+    headers.push("예시");
+  const { table, body } = grid(headers);
+  function append(field, indent) {
+    const row = body.insertRow();
+    for (const value of [indent + field.name, field.type, field.format ?? ""])
+      row.insertCell().append(value);
+    row.append(element("td", "center", field.required ? "O" : ""));
+    row.insertCell().append(field.description ?? "");
+    if ("in" in field)
+      row.insertCell().append(field.example ?? "");
+    if ("children" in field)
+      for (const child of field.children ?? [])
+        append(child, `${indent}    `);
+  }
+  for (const field of fields)
+    append(field, "");
+  return table;
 }
 
 // src/static/openapi-browser.ts
-var PREVIEW_DEBOUNCE_MS = 300;
-var uiState = {
-  previewRequestId: 0,
-  previewTimer: null,
-  sourceName: "openapi",
-  sourceUrl: null
-};
 var sourceInput = getElement("sourceFile");
 var sourceText = getElement("sourceText");
-var sourceUrlInput = getElement("sourceUrl");
-var loadUrlButton = getElement("loadUrlBtn");
-var convertButton = getElement("convertBtn");
+var sourceUrl = getElement("sourceUrl");
 var statusText = getElement("status");
-var previewContainer = getElement("preview");
-sourceInput.addEventListener("change", async () => {
-  try {
-    const file = sourceInput.files?.[0];
-    if (!file) {
-      return;
-    }
-    uiState.sourceName = getFileNameWithoutExt(file.name);
-    uiState.sourceUrl = null;
-    sourceText.value = await file.text();
-    setStatus(`파일 로드 완료: ${file.name}`);
-    await updatePreview();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    resetPreview();
-    setStatus(`파일 로드 오류: ${message}`, true);
-  }
+var preview = getElement("preview");
+var sourceName = "openapi";
+var baseUrl;
+var timer;
+var current = new AbortController;
+function beginUpdate() {
+  clearTimeout(timer);
+  current.abort();
+  current = new AbortController;
+  return current.signal;
+}
+sourceInput.addEventListener("change", () => {
+  const file = sourceInput.files?.[0];
+  if (file)
+    load2(file);
 });
 sourceText.addEventListener("input", () => {
-  if (!sourceInput.files?.[0] && !sourceUrlInput.value.trim()) {
-    uiState.sourceName = "openapi";
-  }
-  schedulePreviewUpdate();
+  if (!sourceInput.files?.[0] && !sourceUrl.value.trim())
+    sourceName = "openapi";
+  const signal = beginUpdate();
+  timer = setTimeout(() => update(signal), 300);
 });
-sourceUrlInput.addEventListener("keydown", (event) => {
+sourceUrl.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     event.preventDefault();
     loadFromUrl();
   }
 });
-loadUrlButton.addEventListener("click", () => {
+getElement("loadUrlBtn").addEventListener("click", loadFromUrl);
+getElement("convertBtn").addEventListener("click", () => update(beginUpdate(), `${sourceName || "openapi"}.xlsx`));
+var params = new URLSearchParams(location.search);
+sourceUrl.value = params.get("url")?.trim() ?? "";
+var content = params.get("content");
+if (content !== null) {
+  sourceText.value = content;
+  update(current.signal);
+} else if (sourceUrl.value)
   loadFromUrl();
-});
-initializeFromQueryParams();
-convertButton.addEventListener("click", async () => {
-  try {
-    const raw = sourceText.value.trim();
-    if (!raw) {
-      throw new Error("OpenAPI 문서 내용을 입력하세요.");
-    }
-    cancelPreviewUpdate();
-    resetPreview();
-    setStatus("OpenAPI 문서 파싱 중...");
-    const xlsxData = await buildXlsxDataFromText(raw, uiState.sourceUrl);
-    setStatus("미리 보기 생성 중...");
-    renderPreview(xlsxData, previewContainer);
-    setStatus("엑셀 파일 생성 중...");
-    const workbook = createWorkbook(xlsxData);
-    const buffer = await workbook.xlsx.writeBuffer();
-    downloadXlsx(buffer, `${uiState.sourceName || "openapi"}.xlsx`);
-    setStatus(`변환 완료: ${xlsxData.endpoints.length}개 API 항목`);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    resetPreview();
-    setStatus(`오류: ${message}`, true);
-  }
-});
-async function initializeFromQueryParams() {
-  const params = new URLSearchParams(window.location.search);
-  const presetUrl = params.get("url")?.trim();
-  const presetContent = params.get("content");
-  if (presetUrl) {
-    sourceUrlInput.value = presetUrl;
-  }
-  if (presetContent !== null) {
-    sourceText.value = presetContent;
-    uiState.sourceName = "openapi";
-    await updatePreview();
-    return;
-  }
-  if (presetUrl) {
-    await loadFromUrl();
-  }
-}
-async function loadFromUrl() {
-  const rawUrl = sourceUrlInput.value.trim();
-  if (!rawUrl) {
-    setStatus("OpenAPI 문서 URL을 입력하세요.", true);
-    return;
-  }
+function loadFromUrl() {
+  const raw = sourceUrl.value.trim();
+  if (!raw)
+    return setStatus("OpenAPI 문서 URL을 입력하세요.", true);
   let url;
   try {
-    url = new URL(rawUrl);
+    url = new URL(raw);
   } catch {
-    setStatus("올바른 URL 형식이 아닙니다.", true);
-    return;
+    return setStatus("올바른 URL 형식이 아닙니다.", true);
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    setStatus("HTTP 또는 HTTPS URL만 지원합니다.", true);
-    return;
-  }
-  try {
-    cancelPreviewUpdate();
+  if (!/^https?:$/.test(url.protocol))
+    return setStatus("HTTP 또는 HTTPS URL만 지원합니다.", true);
+  load2(url);
+}
+async function load2(source) {
+  const signal = beginUpdate();
+  const remote = source instanceof URL;
+  if (remote) {
     resetPreview();
     setStatus("URL에서 OpenAPI 문서를 불러오는 중...");
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
-    }
-    sourceText.value = await response.text();
-    uiState.sourceName = getSourceNameFromUrl(url);
-    uiState.sourceUrl = url.href;
-    setStatus(`URL 로드 완료: ${url.href}`);
-    await updatePreview();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    resetPreview();
-    setStatus(`URL 로드 오류: ${message}`, true);
-  }
-}
-async function updatePreview() {
-  const requestId = ++uiState.previewRequestId;
-  const raw = sourceText.value.trim();
-  if (!raw) {
-    resetPreview();
-    setStatus("");
-    return;
   }
   try {
-    setStatus("미리 보기 업데이트 중...");
-    const xlsxData = await buildXlsxDataFromText(raw, uiState.sourceUrl);
-    if (requestId !== uiState.previewRequestId)
+    const raw = remote ? await fetchText(source.href, signal) : await source.text();
+    if (signal.aborted)
       return;
-    renderPreview(xlsxData, previewContainer);
-    setStatus(`미리 보기 업데이트 완료: ${xlsxData.endpoints.length}개 API 항목`);
+    sourceText.value = raw;
+    baseUrl = remote ? source.href : undefined;
+    const name = remote ? source.pathname.split("/").filter(Boolean).pop() : source.name;
+    sourceName = name ? getFileNameWithoutExt(name) : "openapi";
   } catch (error) {
-    if (requestId !== uiState.previewRequestId)
-      return;
-    const message = error instanceof Error ? error.message : String(error);
+    if (!signal.aborted)
+      fail(remote ? "URL 로드 오류" : "파일 로드 오류", error);
+    return;
+  }
+  await update(signal);
+}
+async function update(signal, fileName) {
+  if (signal.aborted)
+    return;
+  const download = fileName !== undefined;
+  const action = download ? "변환" : "미리 보기 업데이트";
+  const raw = sourceText.value.trim();
+  if (download || !raw)
     resetPreview();
-    setStatus(`미리 보기 오류: ${message}`, true);
+  if (!raw)
+    return setStatus(download ? "오류: OpenAPI 문서 내용을 입력하세요." : "", download);
+  setStatus(download ? "OpenAPI 문서 파싱 중..." : "미리 보기 업데이트 중...");
+  try {
+    const count = await convert(raw, signal, fileName);
+    if (!signal.aborted)
+      setStatus(`${action} 완료: ${count}개 API 항목`);
+  } catch (error) {
+    if (!signal.aborted)
+      fail(download ? "오류" : "미리 보기 오류", error);
   }
 }
-function schedulePreviewUpdate() {
-  clearPreviewTimer();
-  uiState.previewTimer = setTimeout(() => {
-    uiState.previewTimer = null;
-    updatePreview();
-  }, PREVIEW_DEBOUNCE_MS);
-}
-function cancelPreviewUpdate() {
-  clearPreviewTimer();
-  uiState.previewRequestId++;
-}
-function clearPreviewTimer() {
-  if (uiState.previewTimer === null)
+async function convert(raw, signal, fileName) {
+  const document2 = await parse2(raw, baseUrl, fileName ? undefined : signal);
+  if (signal.aborted && !fileName)
     return;
-  clearTimeout(uiState.previewTimer);
-  uiState.previewTimer = null;
+  const data = extractEndpoints(validateOpenApiDocument(document2));
+  if (!signal.aborted)
+    renderPreview(data, preview);
+  if (fileName) {
+    if (!signal.aborted)
+      setStatus("엑셀 파일 생성 중...");
+    downloadXlsx(await createWorkbook(data).xlsx.writeBuffer(), fileName);
+  }
+  return data.endpoints.length;
 }
-async function buildXlsxDataFromText(raw, baseUrl) {
-  const document2 = await parseOpenApiFromText(raw, baseUrl);
-  const validated = validateOpenApiDocument(document2);
-  return extractEndpoints(validated);
+async function fetchText(url, signal) {
+  const response = await fetch(url, { signal });
+  if (!response.ok)
+    throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
+  return response.text();
 }
-async function parseOpenApiFromText(raw, baseUrl) {
-  if (baseUrl) {
-    return await import_swagger_parser.default.dereference(baseUrl, {
-      resolve: {
-        http: {
-          order: 1,
-          canRead: /^https?:\/\//i,
-          async read(file) {
-            if (file.url === baseUrl)
-              return raw;
-            const response = await fetch(file.url);
-            if (!response.ok) {
-              throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
-            }
-            return response.text();
-          }
+function parse2(raw, url, signal) {
+  if (!url)
+    return import_swagger_parser.default.dereference(jsYaml.load(raw));
+  return import_swagger_parser.default.dereference(url, {
+    resolve: {
+      http: {
+        order: 1,
+        canRead: /^https?:\/\//i,
+        async read(file) {
+          return file.url === url ? raw : fetchText(file.url, signal);
         }
       }
-    });
-  }
-  const parsed = jsYaml.load(raw);
-  return await import_swagger_parser.default.dereference(parsed);
-}
-function validateOpenApiDocument(api) {
-  if (!("openapi" in api) || typeof api.openapi !== "string") {
-    throw new Error("OpenAPI v2는 지원하지 않습니다.");
-  }
-  if (!api.openapi.startsWith("3.")) {
-    throw new Error(`지원하지 않는 OpenAPI 버전입니다: ${api.openapi}`);
-  }
-  return api;
+    }
+  });
 }
 function downloadXlsx(data, fileName) {
   const blob = new Blob([data], {
@@ -49905,8 +49162,12 @@ function downloadXlsx(data, fileName) {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 function resetPreview() {
-  previewContainer.hidden = true;
-  previewContainer.innerHTML = "";
+  preview.hidden = true;
+  preview.replaceChildren();
+}
+function fail(label, error) {
+  resetPreview();
+  setStatus(`${label}: ${error instanceof Error ? error.message : String(error)}`, true);
 }
 function setStatus(message, isError = false) {
   statusText.textContent = message;
@@ -49914,12 +49175,7 @@ function setStatus(message, isError = false) {
 }
 function getElement(id) {
   const element = document.getElementById(id);
-  if (!element) {
+  if (!element)
     throw new Error(`필수 DOM 요소를 찾을 수 없습니다: #${id}`);
-  }
   return element;
-}
-function getSourceNameFromUrl(url) {
-  const lastSegment = url.pathname.split("/").filter(Boolean).pop();
-  return lastSegment ? getFileNameWithoutExt(lastSegment) : "openapi";
 }
