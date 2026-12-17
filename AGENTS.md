@@ -38,4 +38,8 @@ TypeScript 5.x (strict mode): Follow standard conventions
 - 미리보기 HTML(`src/static/openapi-preview.ts`)은 실제 XLSX 출력(`src/writer/xlsx-writer.ts`)의 시트 구성과 표시 조건을 동일하게 유지해야 합니다.
 - XLSX 시트 추가/제거 또는 표시 조건 변경 시 미리보기 탭 구성과 관련 테스트도 함께 갱신해야 합니다.
 
+## 워크플로
+
+이슈 트래커, 이슈 분류, 커밋 메시지, PR, 도메인 문서(`.agents/docs/`) 규칙은 `workflow` 스킬(`.agents/skills/workflow/SKILL.md`)을 참고하세요.
+
 <!-- MANUAL ADDITIONS END -->
