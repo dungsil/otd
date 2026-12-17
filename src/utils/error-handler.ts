@@ -53,11 +53,12 @@ export const ErrorMessages = {
     );
   },
 
-  invalidOpenApi(): AppError {
+  invalidOpenApi(cause?: Error): AppError {
     return new AppError(
       "INVALID_OPENAPI",
       "유효하지 않은 OpenAPI 문서입니다.",
-      "OpenAPI v3 형식인지 확인하세요."
+      "OpenAPI v3 형식인지 확인하세요.",
+      cause
     );
   },
 

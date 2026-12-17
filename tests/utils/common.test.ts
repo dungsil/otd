@@ -125,6 +125,19 @@ describe("formatSampleTitle", () => {
 });
 
 describe("sanitizeSheetName", () => {
+  it("keeps every colliding name usable beyond two-digit suffixes", () => {
+    const prefix = "x".repeat(30);
+    for (const base of ["x", `${prefix}'y`, `${prefix}😀`, " 'x' ", "History"]) {
+      const used = new Set<string>();
+      for (let i = 1; i <= 125; i++) {
+        const name = sanitizeSheetName(base, used);
+        expect(used.size).toBe(i);
+        expect(name.length).toBeLessThanOrEqual(31);
+        expect(name).not.toMatch(/^'|'$|^History$|[\ud800-\udfff]/u);
+      }
+    }
+  });
+
   it("금지 문자를 공백으로 치환해야 한다", () => {
     expect(sanitizeSheetName("users:*?/\\[]admin", new Set())).toBe("users admin");
   });

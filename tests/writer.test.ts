@@ -5,6 +5,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { existsSync, unlinkSync } from "node:fs";
+import ExcelJS from "exceljs";
 import type { OpenAPIV3 } from "openapi-types";
 import type { CliOptions, XlsxData } from "../src/models/types";
 import { parseOpenApi } from "../src/parser/openapi-parser";
@@ -131,6 +132,83 @@ describe("XLSX Writer", () => {
     });
   });
   describe("createTagSheets with multiple tags", () => {
+    it("centers required markers in request and response properties at every displayed depth", () => {
+      for (const required of [true, false]) {
+        const leaf = { name: "leaf", type: "string", required };
+        const properties = [{ name: "parent", type: "object", required, children: [leaf] }];
+        const content = {
+          properties,
+          samples: [],
+          schema: "object",
+          contentType: "application/json",
+        };
+        const endpoints = [
+          {
+            ...xlsxData.endpoints[0],
+            tags: ["test"],
+            parameters: [],
+            requestBodies: [{ ...content, required }],
+            responses: [{ ...content, statusCode: "200", description: "OK" }],
+          },
+        ];
+        const sheet = createWorkbook({ ...xlsxData, endpoints }).getWorksheet("test API");
+        const fields: string[] = [];
+        sheet?.eachRow((row) => {
+          const field = row.getCell(2).text;
+          if (field !== "parent" && field !== "  leaf") return;
+          fields.push(field);
+          expect(row.getCell(5).alignment.vertical).toBe("middle");
+          expect(row.getCell(5).text).toBe(required ? "O" : "");
+        });
+        expect(fields).toEqual(["parent", "  leaf", "parent", "  leaf"]);
+      }
+    });
+    it("preserves tag membership, borders and required alignment on round trip", async () => {
+      const tags = ["a", "b", "c"];
+      const endpoints = Array.from({ length: 8 }, (_, mask) => ({
+        method: "GET" as const,
+        path: `/item/${mask}`,
+        tags: tags.filter((_, bit) => mask & (1 << bit)),
+        parameters: [
+          { name: "flag", type: "boolean", required: !!(mask & 1), in: "query" as const },
+        ],
+        requestBodies: [],
+        responses: [],
+        description: "",
+        summary: "",
+      }));
+      const book = createWorkbook({
+        ...xlsxData,
+        meta: { ...xlsxData.meta, servers: [] },
+        tags: [],
+        endpoints,
+      });
+      const saved = await new ExcelJS.Workbook().xlsx.load(await book.xlsx.writeBuffer());
+      for (const tag of [...tags, "기타"]) {
+        const sheet = saved.getWorksheet(`${tag} API`);
+        if (!sheet) throw new Error(`Missing sheet for ${tag}`);
+        const paths: string[] = [];
+        sheet.eachRow((row) => {
+          if (row.getCell(2).value !== "메서드") return;
+          paths.push(row.getCell(5).text);
+          expect(row.getCell(7).master.address).toBe(`E${row.number}`);
+          expect(row.getCell(2).border.left.style).toBe("medium");
+          expect(row.getCell(5).border.right.style).toBe("medium");
+          expect(row.getCell(3).border.top.style).toBe("medium");
+          expect(sheet.getCell(row.number + 3, 5).alignment.vertical).toBe("middle");
+          expect(sheet.getCell(row.number + 6, 2).border.bottom.style).toBe("medium");
+        });
+        expect(paths).toEqual(
+          endpoints
+            .filter((e) => (tag === "기타" ? !e.tags.length : e.tags.includes(tag)))
+            .map((e) => e.path)
+        );
+        const original = book.getWorksheet(sheet.name);
+        if (!original) throw new Error(`Missing original for ${tag}`);
+        original.unMergeCells("E2:G2");
+        expect(original.getCell("G2").isMerged).toBe(false);
+      }
+    });
     it("두 태그 시트 모두에 다중 태그 엔드포인트를 포함해야 한다", () => {
       const workbook = createWorkbook(extractEndpoints(buildMultiTagDoc()));
 

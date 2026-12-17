@@ -6,11 +6,9 @@ on:
     types: [opened, synchronize, reopened, closed]
     paths:
       - '.github/workflows/preview.yml'
-      - 'src/writer/**'
-      - 'src/transformer/**'
-      - 'src/models/**'
-      - 'src/static/**'
+      - 'src/**'
       - 'scripts/build.mjs'
+      - 'scripts/build-common.mjs'
       - 'package.json'
       - 'bun.lock'
       - 'tests/fixtures/complete.yaml'

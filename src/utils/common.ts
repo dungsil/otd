@@ -56,21 +56,22 @@ const SHEET_NAME_FORBIDDEN = /[*?:/\\[\]]/g;
 const MAX_SHEET_NAME_LENGTH = 31;
 
 export function sanitizeSheetName(rawName: string, usedNames: Set<string>): string {
-  let name = rawName
-    .replace(SHEET_NAME_FORBIDDEN, " ")
-    .replace(/^'+|'+$/g, "")
-    .trim()
-    .replace(/\s+/g, " ");
-  if (name.length === 0) name = "Untitled";
-  name = name.substring(0, MAX_SHEET_NAME_LENGTH);
-  let candidate = name;
-  let suffix = 2;
-  while (usedNames.has(candidate.toLowerCase())) {
-    const suffixStr = ` (${suffix})`;
-    candidate = `${name.substring(0, MAX_SHEET_NAME_LENGTH - suffixStr.length)}${suffixStr}`;
-    suffix++;
-    if (suffix > 99) break;
+  const name =
+    rawName
+      .toWellFormed()
+      .replace(SHEET_NAME_FORBIDDEN, " ")
+      .replace(/^['\s]+|['\s]+$/g, "")
+      .replace(/\s+/g, " ") || "Untitled";
+  for (let i = 1; ; i++) {
+    const suffix = i === 1 ? "" : ` (${i})`;
+    const prefix = name
+      .slice(0, MAX_SHEET_NAME_LENGTH - suffix.length)
+      .replace(/[\ud800-\udbff]$/, "")
+      .replace(/['\s]+$/, "");
+    const candidate = prefix + suffix;
+    const key = candidate.toLowerCase();
+    if (key === "history" || usedNames.has(key)) continue;
+    usedNames.add(key);
+    return candidate;
   }
-  usedNames.add(candidate.toLowerCase());
-  return candidate;
 }
