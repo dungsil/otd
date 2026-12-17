@@ -60,43 +60,60 @@ describe("Endpoint Extractor", () => {
       }
     });
 
-    it("같은 경로의 API 항목은 지정된 HTTP 메서드 순서로 정렬되어야 한다", () => {
-      const document: OpenAPIV3.Document = {
-        openapi: "3.0.0",
-        info: {
-          title: "정렬 테스트 API",
-          version: "1.0.0",
-        },
-        paths: {
-          "/sort-test": {
-            delete: {
-              responses: { "204": { description: "삭제됨" } },
-            },
-            put: {
-              responses: { "200": { description: "수정됨" } },
-            },
-            patch: {
-              responses: { "200": { description: "부분 수정됨" } },
-            },
-            post: {
-              responses: { "201": { description: "생성됨" } },
-            },
-            get: {
-              responses: { "200": { description: "조회됨" } },
-            },
-          },
-        },
-      };
+    it("메서드 부분집합과 선언 순서에 관계없이 출력 순서가 일정하다", () => {
+      const order = ["GET", "POST", "PATCH", "PUT", "DELETE", "HEAD", "OPTIONS"];
+      for (let mask = 0; mask < 2 ** order.length; mask++) {
+        const selected = order.filter((_, i) => mask & (1 << i));
+        for (const methods of [selected, [...selected].reverse()]) {
+          const path = Object.fromEntries(
+            methods.map((method) => [method.toLowerCase(), { responses }])
+          );
+          expect(extractPath(path).map((e) => e.method)).toEqual(selected);
+        }
+      }
+    });
 
-      const result = extractEndpoints(document);
+    it("이름 있는 예시는 단일 예시보다 우선하고 falsy 값도 보존한다", () => {
+      for (const [value, text] of [
+        [false, "false"],
+        [0, "0"],
+        [null, "null"],
+        ["", ""],
+        ["한글", "한글"],
+        [{ id: 1 }, '{\n  "id": 1\n}'],
+      ] as const) {
+        for (const [media, expected] of [
+          [
+            { example: "ignored", examples: { key: { summary: "title", value } } },
+            { name: "key", summary: "title", value: text },
+          ],
+          [{ example: value }, { value: text }],
+        ] as const) {
+          const content = { "application/json": media };
+          const [ep] = extractPath({
+            post: { requestBody: { content }, responses: { 200: { description: "ok", content } } },
+          });
+          expect(ep?.requestBodies[0]?.samples).toEqual([expected]);
+          expect(ep?.responses[0]?.samples).toEqual([expected]);
+        }
+      }
+    });
 
-      expect(result.endpoints.map((endpoint) => endpoint.method)).toEqual([
-        "GET",
-        "POST",
-        "PATCH",
-        "PUT",
-        "DELETE",
-      ]);
+    it("쿼리 예시의 이름과 값을 URL 구분 문자와 관계없이 복원할 수 있다", () => {
+      for (const name of ["tags", "a&b", "a=b", "one+two", "한글%20"]) {
+        const values = ["a&b", "+=", "한 글", "", "a,b"];
+        for (const explode of [true, false]) {
+          const parameters = [{ name, in: "query", example: values, explode }];
+          const [ep] = extractPath({ get: { parameters, responses } });
+          const query = ep?.parameters[0]?.example ?? "";
+          if (explode) expect(new URLSearchParams(query).getAll(name)).toEqual(values);
+          else {
+            const [key, list] = query.split("=");
+            expect(decodeURIComponent(key ?? "")).toBe(name);
+            expect(list?.split(",").map(decodeURIComponent)).toEqual(values);
+          }
+        }
+      }
     });
 
     it("파라미터 정보가 추출되어야 한다", () => {
@@ -314,116 +331,154 @@ describe("Endpoint Extractor", () => {
   });
 });
 
-function buildOverrideDoc(): OpenAPIV3.Document {
-  return {
+function extractPath(pathItem: OpenAPIV3.PathItemObject, path = "/orders") {
+  return extractEndpoints({
     openapi: "3.0.0",
-    info: { title: "Parameter Override API", version: "1.0.0" },
-    paths: {
-      "/orders/{id}": {
-        parameters: [
-          {
-            name: "id",
-            in: "path",
-            required: true,
-            description: "path-level",
-            schema: { type: "string" },
-          },
-          {
-            name: "filter",
-            in: "query",
-            description: "path-level-only",
-            schema: { type: "string" },
-          },
-        ],
-        get: {
-          parameters: [
-            {
-              name: "id",
-              in: "path",
-              required: true,
-              description: "operation-level",
-              schema: { type: "integer", format: "int64" },
-            },
-            {
-              name: "limit",
-              in: "query",
-              description: "operation-only",
-              schema: { type: "integer", format: "int32" },
-            },
-          ],
-          responses: { "200": { description: "OK" } },
-        },
-      },
-    },
-  };
+    info: { title: "Orders", version: "1.0.0" },
+    paths: { [path]: pathItem },
+  }).endpoints;
 }
 
-describe("Parameter override", () => {
-  it("operation-level 파라미터가 path-level 파라미터를 대체해야 한다", () => {
-    const endpoint = extractEndpoints(buildOverrideDoc()).endpoints[0];
-    const idParams = endpoint?.parameters.filter(
-      (parameter) => parameter.name === "id" && parameter.in === "path"
-    );
-
-    expect(idParams).toHaveLength(1);
-    expect(idParams?.[0]).toMatchObject({
-      type: "integer",
-      format: "int64",
-      description: "operation-level",
-    });
-  });
-
-  it("path-level에만 있는 파라미터를 보존해야 한다", () => {
-    const endpoint = extractEndpoints(buildOverrideDoc()).endpoints[0];
-    const filter = endpoint?.parameters.find((parameter) => parameter.name === "filter");
-
-    expect(filter).toMatchObject({
-      in: "query",
-      type: "string",
-      description: "path-level-only",
-    });
-  });
-
-  it("operation-level에만 있는 파라미터를 정상 추출해야 한다", () => {
-    const endpoint = extractEndpoints(buildOverrideDoc()).endpoints[0];
-    const limit = endpoint?.parameters.find((parameter) => parameter.name === "limit");
-
-    expect(limit).toMatchObject({
-      in: "query",
-      type: "integer",
-      format: "int32",
-      description: "operation-only",
-    });
-  });
+it("조합 스키마의 속성 이름과 필수 여부를 객체와 배열 안에서도 보존한다", () => {
+  for (const keyword of ["allOf", "oneOf", "anyOf"]) {
+    for (const name of ["id", "constructor", "__proto__", "속성"]) {
+      const leaf = { type: "object", properties: { [name]: { type: "string" } }, required: [name] };
+      const composed = { [keyword]: [leaf] };
+      for (const nested of [composed, { type: "array", items: composed }]) {
+        const schema = { type: "object", properties: { nested } } as OpenAPIV3.SchemaObject;
+        const content = { "application/json": { schema, example: {} } };
+        const [endpoint] = extractPath({
+          post: { requestBody: { content }, responses: { 200: { description: "OK", content } } },
+        });
+        for (const body of [...endpoint.requestBodies, ...endpoint.responses]) {
+          expect(body.properties[0]?.children).toMatchObject([
+            { name, type: "string", required: keyword === "allOf" },
+          ]);
+        }
+      }
+    }
+  }
 });
 
-function buildMultiTagDoc(): OpenAPIV3.Document {
-  return {
-    openapi: "3.0.0",
-    info: { title: "Multi-tag API", version: "1.0.0" },
-    paths: {
-      "/multi-tag": {
-        get: {
-          tags: ["users", "admin"],
-          responses: { "200": { description: "성공" } },
-        },
-        post: {
-          tags: ["users", "admin", "products"],
-          responses: { "201": { description: "생성됨" } },
-        },
-      },
-    },
-  };
-}
-
-describe("Multi-tag endpoints", () => {
-  it("엔드포인트의 모든 태그를 보존해야 한다", () => {
-    const endpoint = extractEndpoints(buildMultiTagDoc()).endpoints.find(
-      ({ method, path }) => method === "GET" && path === "/multi-tag"
-    );
-
-    expect(endpoint?.tags).toHaveLength(2);
-    expect(endpoint?.tags).toContain("users");
-    expect(endpoint?.tags).toContain("admin");
+it("구분자가 포함된 format과 description이 다른 스키마를 병합하지 않는다", () => {
+  const media = (format: string, description: string): OpenAPIV3.MediaTypeObject => ({
+    schema: { type: "object", properties: { field: { type: "string", format, description } } },
   });
+  for (const value of ["example", "|", "한글"]) {
+    const content = {
+      "application/json": media("text", `${value}|0|suffix`),
+      "text/plain": media(`text|0|${value}`, "suffix"),
+    };
+    const [endpoint] = extractPath({
+      post: { requestBody: { content }, responses: { 200: { description: "OK", content } } },
+    });
+    expect(endpoint?.requestBodies.map((body) => body.contentType)).toEqual(Object.keys(content));
+    expect(endpoint?.responses.map((body) => body.contentType)).toEqual(Object.keys(content));
+  }
+});
+
+const responses = { 200: { description: "OK" } };
+
+it("같은 요청·응답 콘텐츠는 파일을 분리하고 동일 스키마의 예시를 먼저 나온 순서로 병합한다", () => {
+  for (const file of ["application/octet-stream", "multipart/form-data"]) {
+    const content = {
+      "application/json": { examples: { first: { value: 1 } } },
+      [file]: { example: "ignored" },
+      "text/plain": { examples: { first: { value: 2 }, second: { value: 3 } } },
+    };
+    const [endpoint] = extractPath({
+      post: {
+        requestBody: { content, required: true },
+        responses: { 200: { description: "OK", content }, 204: { description: "Empty" } },
+      },
+    });
+    const bodies = [
+      { contentType: file, schema: "(파일)", properties: [], samples: [] },
+      {
+        contentType: "application/json, text/plain",
+        schema: "",
+        properties: [],
+        samples: [
+          { name: "first", value: "1" },
+          { name: "second", value: "3" },
+        ],
+      },
+    ];
+    expect(endpoint?.requestBodies).toEqual(bodies.map((body) => ({ required: true, ...body })));
+    expect(endpoint?.responses).toEqual([
+      ...bodies.map((body) => ({ statusCode: "200", description: "OK", ...body })),
+      { statusCode: "204", description: "Empty", properties: [], samples: [] },
+    ]);
+  }
+});
+
+it("같은 위치와 이름의 파라미터만 해당 operation에서 제자리 대체한다", () => {
+  const locations = ["path", "query", "header", "cookie"];
+  for (const name of ["id", "ID", "x-id"]) {
+    const parameters = locations.map(
+      (location): OpenAPIV3.ParameterObject => ({
+        name,
+        in: location,
+        required: location === "path",
+        description: "shared",
+        schema: { type: "string" },
+      })
+    );
+    for (const location of locations) {
+      const [get, post] = extractPath(
+        {
+          parameters,
+          get: {
+            parameters: [
+              { name: "limit", in: "query", schema: { type: "integer", format: "int32" } },
+              {
+                name,
+                in: location,
+                required: true,
+                description: "override",
+                schema: { type: "integer", format: "int64" },
+              },
+            ],
+            responses,
+          },
+          post: { responses },
+        },
+        `/orders/{${name}}`
+      );
+      const shared = locations.map((place) => ({
+        name,
+        in: place,
+        type: "string",
+        description: "shared",
+        required: place === "path",
+      }));
+      expect(post?.parameters).toMatchObject(shared);
+      expect(get?.parameters).toHaveLength(5);
+      expect(get?.parameters).toMatchObject([
+        ...shared.map((p) =>
+          p.in === location
+            ? { ...p, type: "integer", format: "int64", description: "override", required: true }
+            : p
+        ),
+        { name: "limit", in: "query", type: "integer", format: "int32" },
+      ]);
+    }
+  }
+});
+
+it("태그의 순서와 중복을 각 operation별로 보존한다", () => {
+  const names = ["users", "admin", "상품"];
+  let cases: string[][] = [[]];
+  for (let length = 0; length <= 3; length++) {
+    for (const tags of cases) {
+      const reversed = [...tags].reverse();
+      const endpoints = extractPath({
+        get: { tags: [...tags], responses },
+        post: { tags: [...reversed], responses },
+        delete: { responses },
+      });
+      expect(endpoints.map((e) => e.tags)).toEqual([tags, reversed, []]);
+    }
+    cases = cases.flatMap((tags) => names.map((name) => [...tags, name]));
+  }
 });

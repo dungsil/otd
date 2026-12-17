@@ -2,213 +2,107 @@ import { describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
+import { assetName, platforms } from "../scripts/build-common.mjs";
 
-type RunBlock = {
-  file: string;
-  line: number;
-  script: string;
+type Step = {
+  name: string;
+  id?: string;
+  run?: string;
+  uses?: string;
+  env?: Record<string, string>;
+  with?: Record<string, string | boolean | number>;
 };
 
-type ReleaseActionStep = {
-  file: string;
-  line: number;
-  inputs: Map<string, string>;
-};
+type Job = { steps: Step[]; if?: string; permissions?: Record<string, string> };
 
-const workflowFiles = [
-  ".github/workflows/ci.yml",
-  ".github/workflows/nightly-release.yml",
-  ".github/workflows/pages.yml",
-  ".github/workflows/preview.yml",
-  ".github/workflows/release.yml",
-];
-
-function leadingSpaces(line: string): number {
-  return line.match(/^ */)?.[0].length ?? 0;
+function workflow(name: string) {
+  return Bun.YAML.parse(readFileSync(`.github/workflows/${name}.yml`, "utf8")) as {
+    jobs: Record<string, Job>;
+    on: { pull_request: { paths: string[] } };
+    concurrency?: { "cancel-in-progress": boolean };
+  };
 }
 
-function extractRunBlocks(file: string): RunBlock[] {
-  const content = readFileSync(join(process.cwd(), file), "utf8");
-  const lines = content.split(/\r?\n/);
-  const blocks: RunBlock[] = [];
+const ci = workflow("ci");
+const pages = workflow("pages");
+const preview = workflow("preview");
+const release = workflow("release");
+const nightly = workflow("nightly-release");
+const workflows = { ci, pages, preview, release, nightly };
 
-  for (let index = 0; index < lines.length; index += 1) {
-    const match = /^(\s*)run:\s*\|\s*$/.exec(lines[index]);
-    if (!match) {
-      continue;
-    }
-
-    const line = index + 1;
-    const runIndent = match[1].length;
-    const contentIndent = runIndent + 2;
-    const scriptLines: string[] = [];
-    index += 1;
-
-    while (index < lines.length) {
-      const line = lines[index];
-
-      if (line.trim() === "") {
-        scriptLines.push("");
-        index += 1;
-        continue;
-      }
-
-      if (leadingSpaces(line) <= runIndent) {
-        index -= 1;
-        break;
-      }
-
-      scriptLines.push(line.slice(Math.min(leadingSpaces(line), contentIndent)));
-      index += 1;
-    }
-
-    blocks.push({
-      file,
-      line,
-      script: scriptLines.join("\n"),
-    });
-  }
-
-  return blocks;
+function script(job: Job, name: string) {
+  const run = job.steps.find((step) => step.name === name)?.run;
+  if (!run) throw new Error(`Missing script: ${name}`);
+  return run;
 }
 
-function findWithIndex(lines: string[], startIndex: number, indent: number): number {
-  return lines.findIndex(
-    (line, lineIndex) =>
-      lineIndex > startIndex && leadingSpaces(line) === indent && line.trim() === "with:"
+function bash(input: string, flag = "-e") {
+  const result = spawnSync("bash", [flag], { input, encoding: "utf8" });
+  expect(result.status, `${result.error ?? result.stderr}\n${input}`).toBe(0);
+  return result.stdout.trim().split(/\r?\n/);
+}
+
+function checkUpload(steps: Step[], step: Step, prerelease: boolean) {
+  const tag = prerelease ? "NIGHTLY_TAG" : "RELEASE_TAG";
+  expect(step.with?.draft).toBe(true);
+  expect(step.with?.prerelease ?? false).toBe(prerelease);
+  expect(step.with?.tag_name).toBe(`\${{ env.${tag} }}`);
+  const files = String(step.with?.files).split("\n");
+  expect(files.filter((file) => file.startsWith("dist/exe/")).sort()).toEqual(
+    platforms.map((platform) => `dist/exe/${assetName(platform)}`).sort()
   );
-}
-
-function collectWithInputs(
-  lines: string[],
-  withIndex: number,
-  parentIndent: number
-): Map<string, string> {
-  const inputs = new Map<string, string>();
-
-  for (let inputIndex = withIndex + 1; inputIndex < lines.length; inputIndex += 1) {
-    const line = lines[inputIndex];
-
-    if (line.trim() === "") {
-      continue;
-    }
-
-    if (leadingSpaces(line) <= parentIndent) {
-      break;
-    }
-
-    const inputMatch = /^\s+([A-Za-z_][A-Za-z0-9_-]*):\s*(.*)$/.exec(line);
-    if (inputMatch) {
-      inputs.set(inputMatch[1], inputMatch[2].trim());
-    }
+  for (const asset of ["dist/index.html", "dist/openapi-to-document.js"]) {
+    expect(files).toContain(asset);
   }
-
-  return inputs;
-}
-
-function extractReleaseActionSteps(file: string): ReleaseActionStep[] {
-  const content = readFileSync(join(process.cwd(), file), "utf8");
-  const lines = content.split(/\r?\n/);
-  const steps: ReleaseActionStep[] = [];
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const usesMatch = /^(\s*)uses:\s*softprops\/action-gh-release@/.exec(lines[index]);
-    if (!usesMatch) {
-      continue;
-    }
-
-    const usesIndent = usesMatch[1].length;
-    const withIndex = findWithIndex(lines, index, usesIndent);
-
-    if (withIndex === -1) {
-      continue;
-    }
-
-    steps.push({
-      file,
-      line: index + 1,
-      inputs: collectWithInputs(lines, withIndex, usesIndent),
-    });
-  }
-
-  return steps;
-}
-
-function isDraftReleaseWithFiles(step: ReleaseActionStep): boolean {
-  return step.inputs.get("draft") === "true" && step.inputs.has("files");
-}
-
-function hasPublishDraftRunBlock(step: ReleaseActionStep): boolean {
-  return extractRunBlocks(step.file).some(
-    (block) =>
-      block.line > step.line &&
-      /\bgh\s+release\s+edit\b/.test(block.script) &&
-      /--draft=false\b/.test(block.script) &&
-      (step.inputs.get("prerelease") === "true"
-        ? /--prerelease\b/.test(block.script)
-        : !/--prerelease\b/.test(block.script))
+  const publish = steps
+    .slice(steps.indexOf(step) + 1)
+    .find(({ run }) => run?.includes("gh release edit"));
+  expect(publish?.run?.trim()).toBe(
+    `gh release edit "$${tag}" --draft=false${prerelease ? " --prerelease" : ""}`
   );
 }
 
 describe("GitHub Actions workflows", () => {
-  it("run blocks should be valid bash scripts", () => {
-    const runBlocks = workflowFiles.flatMap(extractRunBlocks);
-
-    expect(runBlocks.length).toBeGreaterThan(0);
-
-    for (const block of runBlocks) {
-      const result = spawnSync("bash", ["-n"], {
-        input: block.script,
-        encoding: "utf8",
-      });
-
-      expect(
-        result.status,
-        `${block.file}:${block.line} contains invalid bash:\n${result.stderr}\n--- script ---\n${block.script}`
-      ).toBe(0);
+  it("rebuilds previews for converter and build source changes", () => {
+    const paths = preview.on.pull_request.paths.map((pattern) => new Bun.Glob(pattern));
+    for (const pattern of ["src/**/*", "scripts/build*.mjs"]) {
+      for (const file of new Bun.Glob(pattern).scanSync({ onlyFiles: true })) {
+        const path = file.replaceAll("\\", "/");
+        if (path === "scripts/build-exe.mjs") continue;
+        expect(
+          paths.some((glob) => glob.match(path)),
+          path
+        ).toBe(true);
+      }
     }
+  });
+
+  it("run blocks should be valid bash scripts", () => {
+    const blocks: string[] = [];
+    for (const [file, workflow] of Object.entries(workflows)) {
+      for (const job of Object.values(workflow.jobs)) {
+        for (const { name, run } of job.steps) {
+          if (run) blocks.push(`# ${file}: ${name}\n(\n${run}\n)`);
+        }
+      }
+    }
+    expect(blocks.length).toBeGreaterThan(0);
+    bash(blocks.join("\n"), "-n");
   }, 15_000);
 
-  it("release assets should be uploaded to draft releases", () => {
-    const releaseSteps = workflowFiles.flatMap(extractReleaseActionSteps);
-    const unsafeReleases = releaseSteps.filter(
-      (step) => step.inputs.has("files") && step.inputs.get("draft") !== "true"
-    );
-
-    expect(
-      unsafeReleases,
-      unsafeReleases
-        .map((step) => `${step.file}:${step.line} uploads release assets without draft: true`)
-        .join("\n")
-    ).toEqual([]);
-  });
-
-  it("draft release assets should be published after upload", () => {
-    const releaseSteps = workflowFiles.flatMap(extractReleaseActionSteps);
-    const unpublishedDrafts = releaseSteps
-      .filter(isDraftReleaseWithFiles)
-      .filter((step) => !hasPublishDraftRunBlock(step));
-
-    expect(
-      unpublishedDrafts,
-      unpublishedDrafts
-        .map((step) => `${step.file}:${step.line} creates a draft release without publishing it`)
-        .join("\n")
-    ).toEqual([]);
-  });
-
-  it("release workflows should include static web converter assets", () => {
-    const releaseWorkflowFiles = [
-      ".github/workflows/release.yml",
-      ".github/workflows/nightly-release.yml",
-    ];
-
-    for (const file of releaseWorkflowFiles) {
-      const content = readFileSync(join(process.cwd(), file), "utf8");
-      expect(content, `${file} should upload dist/index.html`).toContain("dist/index.html");
-      expect(content, `${file} should upload dist/openapi-to-document.js`).toContain(
-        "dist/openapi-to-document.js"
+  it("uploads assets to drafts before publishing the matching release", () => {
+    for (const [file, workflow] of Object.entries(workflows)) {
+      const prerelease = file === "nightly";
+      const uploads = Object.values(workflow.jobs).flatMap(({ steps }) =>
+        steps
+          .filter(
+            (step) => step.uses?.startsWith("softprops/action-gh-release@") && step.with?.files
+          )
+          .map((step) => ({ step, steps }))
       );
+      expect(uploads, file).toHaveLength(prerelease || file === "release" ? 1 : 0);
+      for (const { step, steps } of uploads) checkUpload(steps, step, prerelease);
     }
   });
 
@@ -221,10 +115,20 @@ describe("GitHub Actions workflows", () => {
     expect(content).toContain("./gradle-plugin/gradlew -p gradle-plugin check");
   });
 
+  it("installs Chromium before CI and nightly tests", () => {
+    for (const job of [ci.jobs.build, nightly.jobs.nightly]) {
+      const runs = job.steps.map(({ run }) => run);
+      const install = runs.indexOf("bunx playwright install --with-deps chromium");
+      expect(install).toBeGreaterThanOrEqual(0);
+      expect(runs.indexOf("bun test")).toBeGreaterThan(install);
+    }
+  });
+
   it("pages workflow should deploy only the successful Build and Test artifact", () => {
     const pagesContent = readFileSync(join(process.cwd(), ".github/workflows/pages.yml"), "utf8");
     const ciContent = readFileSync(join(process.cwd(), ".github/workflows/ci.yml"), "utf8");
 
+    expect(pages.concurrency?.["cancel-in-progress"]).toBe(false);
     expect(pagesContent).toContain("workflow_run:");
     expect(pagesContent).toContain("workflows: [Build and Test]");
     expect(pagesContent).toContain("types: [completed]");
@@ -258,7 +162,68 @@ describe("GitHub Actions workflows", () => {
     expect(content).toContain("- '.github/workflows/preview.yml'");
     expect(content).not.toContain("workflow_run:");
     expect(content).not.toContain("workflows: [Build and Test]");
+    expect(preview.jobs["comment-preview"].permissions).toMatchObject({
+      issues: "write",
+      "pull-requests": "write",
+    });
+    for (const name of ["comment-preview", "deploy-preview", "cleanup"]) {
+      expect(preview.jobs[name].if).toContain("github.event.pull_request.head.repo.fork == false");
+    }
   });
+
+  it.each([1, 12345])(
+    "creates and updates matching preview and download URLs for PR #%i",
+    async (number) => {
+      const source = preview.jobs["comment-preview"].steps[0].with?.script;
+      const dir = `preview/pr-${number}`;
+      for (const name of ["deploy-preview", "cleanup"]) {
+        const step = preview.jobs[name].steps.find(({ env }) => env?.PREVIEW_DIR);
+        expect(
+          step?.env?.PREVIEW_DIR.replace(`\${{ github.event.pull_request.number }}`, String(number))
+        ).toBe(dir);
+        expect(step?.run).toContain('rm -rf "$PREVIEW_DIR"');
+      }
+      for (const base of [undefined, "  ", " https://example.org/docs/// "]) {
+        const context = {
+          repo: { owner: "owner", repo: "project" },
+          issue: { number },
+          runId: number + 100,
+        };
+        const env = { ARTIFACT_ID: String(number + 200), PAGES_BASE_URL: base };
+        const comments: { id: number; body: string }[] = [];
+        const issues = {
+          listComments: () => ({ data: comments }),
+          createComment: ({ body, issue_number }: { body: string; issue_number: number }) => {
+            expect(issue_number).toBe(number);
+            comments.push({ id: 42, body });
+          },
+          updateComment: ({ body, comment_id }: { body: string; comment_id: number }) => {
+            expect(comment_id).toBe(42);
+            comments[0].body = body;
+          },
+        };
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await runInNewContext(`(async () => {${source}})()`, {
+            context,
+            process: { env },
+            github: { rest: { issues } },
+          });
+          expect(comments).toHaveLength(1);
+          const root = base?.trim()
+            ? "https://example.org/docs"
+            : "https://owner.github.io/project";
+          expect(comments[0].body).toContain(
+            `](${root}/${dir}/?url=https://petstore3.swagger.io/api/v3/openapi.json)`
+          );
+          expect(comments[0].body).toContain(
+            `](https://github.com/owner/project/actions/runs/${context.runId}/artifacts/${env.ARTIFACT_ID})`
+          );
+          context.runId++;
+          env.ARTIFACT_ID = String(number + 201);
+        }
+      }
+    }
+  );
 
   it("release and nightly workflows should inject the build date automatically", () => {
     const releaseWorkflowFiles = [
@@ -278,35 +243,61 @@ describe("GitHub Actions workflows", () => {
     }
   });
 
-  it("수동 릴리스는 태그가 없으면 생성한 뒤 해당 태그를 사용해야 한다", () => {
-    const content = readFileSync(join(process.cwd(), ".github/workflows/release.yml"), "utf8");
-
-    const createTagIndex = content.indexOf('git tag "$RELEASE_TAG"');
-    const pushTagIndex = content.indexOf('git push origin "refs/tags/$RELEASE_TAG"');
-    const checkoutAfterCreateIndex = content.indexOf(
-      'git checkout --detach "$RELEASE_TAG"',
-      pushTagIndex
+  it("creates only missing manual tags and checks out the selected tag", () => {
+    const job = release.jobs.release;
+    expect(job.steps[0].with?.["fetch-depth"]).toBe(0);
+    const cases = ["push", "workflow_dispatch"].flatMap((event) =>
+      [0, 1].map((missing) => ({ event, missing }))
     );
-
-    expect(content).toContain("fetch-depth: 0");
-    expect(content).toContain("git fetch --force --tags origin");
-    expect(content).toContain(`if [ "\${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then`);
-    expect(content).toContain('git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG"');
-    expect(createTagIndex).toBeGreaterThan(-1);
-    expect(pushTagIndex).toBeGreaterThan(createTagIndex);
-    expect(checkoutAfterCreateIndex).toBeGreaterThan(pushTagIndex);
+    const traces = cases.map(
+      ({ event, missing }, i) => `(
+      GITHUB_EVENT_NAME=${event}
+      RELEASE_TAG=v1.0.${i}
+      git() {
+        case "$1" in
+          config) return 0 ;;
+          rev-parse) [[ "$*" == "rev-parse --verify --quiet refs/tags/$RELEASE_TAG" ]] && return ${missing} ;;
+          *) echo "$*" ;;
+        esac
+      }
+      ${script(job, "Ensure release tag exists")}
+    )`
+    );
+    expect(bash(traces.join("\n"))).toEqual(
+      cases.flatMap(({ event, missing }, i) => [
+        "fetch --force --tags origin",
+        ...(event === "workflow_dispatch" && missing
+          ? [`tag v1.0.${i}`, `push origin refs/tags/v1.0.${i}`]
+          : []),
+        `checkout --detach v1.0.${i}`,
+      ])
+    );
   });
 
   it("nightly release should skip tag creation when the latest nightly tag targets HEAD", () => {
-    const content = readFileSync(
-      join(process.cwd(), ".github/workflows/nightly-release.yml"),
-      "utf8"
+    expect(nightly.jobs.changes.steps[0].with?.["fetch-depth"]).toBe(0);
+    expect(nightly.jobs.changes.steps.map((step) => step.id)).toContain("nightly-change-check");
+    expect(nightly.jobs.nightly.if).toBe("needs.changes.outputs.should_release == 'true'");
+    const cases = ["abc", "def"].flatMap((head) =>
+      ["", "abc", "def"].map((previous) => ({ head, previous }))
     );
-
-    expect(content).toContain("id: nightly-change-check");
-    expect(content).toContain("fetch-depth: 0");
-    expect(content).toContain("git rev-list -n 1");
-    expect(content).toContain("should_release=false");
-    expect(content).toContain("if: needs.changes.outputs.should_release == 'true'");
+    const checks = cases.map(
+      ({ head, previous }) => `(
+      git() {
+        case "$1" in
+          for-each-ref) echo "${previous && "nightly-1"}" ;;
+          rev-list) [[ "$*" == "rev-list -n 1 nightly-1" ]] && echo "${previous}" ;;
+          rev-parse) echo ${head} ;;
+        esac
+      }
+      ${script(nightly.jobs.changes, "Check for nightly changes")}
+    ) > /dev/null`
+    );
+    expect(
+      bash(`GITHUB_OUTPUT=$(mktemp)
+      trap 'unlink "$GITHUB_OUTPUT"' EXIT
+      ${checks.join("\n")}
+      while read -r line; do echo "$line"; done < "$GITHUB_OUTPUT"`)
+    ).toEqual(cases.map(({ head, previous }) => `should_release=${head !== previous}`));
   });
 });

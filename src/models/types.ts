@@ -3,16 +3,8 @@
  * @module models/types
  */
 
-// ============================================================================
-// HTTP 메서드 타입
-// ============================================================================
-
 /** 지원하는 HTTP 메서드 */
 export type HttpMethod = "GET" | "POST" | "PATCH" | "PUT" | "DELETE" | "HEAD" | "OPTIONS";
-
-// ============================================================================
-// OpenAPI 변환 관련 타입
-// ============================================================================
 
 /**
  * 개별 API 엔드포인트 정보
@@ -39,40 +31,30 @@ export interface EndpointInfo {
   operationId?: string;
 }
 
-/**
- * 요청 매개변수 정보
- */
-export interface ParameterInfo {
-  /** 매개변수 이름 */
+/** 매개변수와 스키마 속성에 공통으로 표시하는 열 */
+interface FieldInfo {
   name: string;
-  /** 매개변수 위치 */
-  in: "query" | "path" | "header" | "cookie";
-  /** 필수 여부 */
   required: boolean;
-  /** 데이터 타입 */
   type: string;
-  /** 데이터 형식 (선택) */
   format?: string;
-  /** 설명 (선택) */
   description?: string;
-  /** 예시 값 (선택) */
+}
+
+export interface ParameterInfo extends FieldInfo {
+  in: "query" | "path" | "header" | "cookie";
   example?: string;
 }
 
-/**
- * 요청 본문 정보
- */
-export interface RequestBodyInfo {
-  /** 필수 여부 */
+interface BodyInfo {
+  properties: SchemaPropertyInfo[];
+  samples: SampleInfo[];
+}
+
+export interface RequestBodyInfo extends BodyInfo {
   required: boolean;
-  /** Content-Type */
   contentType: string;
   /** 스키마 문자열 표현 */
   schema: string;
-  /** 스키마 속성 목록 */
-  properties: SchemaPropertyInfo[];
-  /** 샘플 데이터 목록 */
-  samples: SampleInfo[];
 }
 
 /**
@@ -87,40 +69,16 @@ export interface SampleInfo {
   value: string;
 }
 
-/**
- * 스키마 속성 정보
- */
-export interface SchemaPropertyInfo {
-  /** 속성 이름 */
-  name: string;
-  /** 데이터 타입 */
-  type: string;
-  /** 데이터 형식 (선택) */
-  format?: string;
-  /** 필수 여부 */
-  required: boolean;
-  /** 설명 (선택) */
-  description?: string;
+export interface SchemaPropertyInfo extends FieldInfo {
   /** 중첩 속성 목록 (object 또는 array<object>인 경우) */
   children?: SchemaPropertyInfo[];
 }
 
-/**
- * 응답 정보
- */
-export interface ResponseInfo {
-  /** HTTP 상태 코드 */
+export interface ResponseInfo extends BodyInfo {
   statusCode: string;
-  /** 응답 설명 */
   description: string;
-  /** Content-Type (선택) */
   contentType?: string;
-  /** 스키마 문자열 표현 (선택) */
   schema?: string;
-  /** 스키마 속성 목록 */
-  properties: SchemaPropertyInfo[];
-  /** 샘플 데이터 목록 */
-  samples: SampleInfo[];
 }
 
 /**
@@ -167,13 +125,7 @@ export interface SecuritySchemeInfo {
   description?: string;
 }
 
-// ============================================================================
-// CLI 관련 타입
-// ============================================================================
-
-/**
- * CLI 옵션 파싱 결과
- */
+/** CLI 옵션 파싱 결과 */
 export interface CliOptions {
   /** 입력 파일 경로 */
   inputPath: string;
@@ -187,27 +139,8 @@ export interface CliOptions {
   version: boolean;
 }
 
-// ============================================================================
-// 오류 관련 타입
-// ============================================================================
-
-/**
- * 오류 코드 타입
- */
-export type ErrorCode =
-  | "FILE_NOT_FOUND"
-  | "FILE_EXISTS"
-  | "FILE_READ_ERROR"
-  | "INVALID_OPENAPI"
-  | "UNSUPPORTED_VERSION"
-  | "WRITE_ERROR"
-  | "UNKNOWN_OPTION"
-  | "MISSING_ARGUMENT";
-
-/**
- * 오류 코드별 종료 코드 매핑
- */
-export const EXIT_CODES: Record<ErrorCode, number> = {
+/** 오류 코드별 종료 코드 매핑 */
+export const EXIT_CODES = {
   FILE_NOT_FOUND: 1,
   FILE_EXISTS: 1,
   FILE_READ_ERROR: 1,
@@ -217,24 +150,18 @@ export const EXIT_CODES: Record<ErrorCode, number> = {
   UNKNOWN_OPTION: 1,
   MISSING_ARGUMENT: 1,
 };
+export type ErrorCode = keyof typeof EXIT_CODES;
 
-/**
- * 구조화된 애플리케이션 오류
- */
+/** 구조화된 애플리케이션 오류 */
 export class AppError extends Error {
-  /** 오류 코드 */
-  readonly code: ErrorCode;
-  /** 원인 오류 (선택) */
-  readonly cause?: Error;
-  /** 해결 안내 메시지 */
-  readonly hint: string;
-
-  constructor(code: ErrorCode, message: string, hint: string, cause?: Error) {
+  constructor(
+    readonly code: ErrorCode,
+    message: string,
+    readonly hint: string,
+    readonly cause?: Error
+  ) {
     super(message);
     this.name = "AppError";
-    this.code = code;
-    this.hint = hint;
-    this.cause = cause;
   }
 
   /**
@@ -244,10 +171,6 @@ export class AppError extends Error {
     return EXIT_CODES[this.code];
   }
 }
-
-// ============================================================================
-// XLSX 관련 타입
-// ============================================================================
 
 /**
  * XLSX 생성에 필요한 전체 데이터

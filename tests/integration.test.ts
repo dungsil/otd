@@ -89,6 +89,23 @@ describe("Integration Tests", () => {
   });
 
   describe("오류 처리 (User Story 3)", () => {
+    it("도움말과 버전은 이후 인자를 무시하고 앞선 오류는 stderr로만 출력한다", async () => {
+      for (const flag of ["--help", "-h", "--version", "-v"]) {
+        const early = await $`bun run src/index.ts ${flag} --bad`.quiet();
+        expect(early.stderr.toString()).toBe("");
+        expect(early.stdout.toString()).toContain(flag.includes("h") ? "사용법:" : "otd v");
+        for (const [invalid, message] of Object.entries({
+          "--bad": "알 수 없는 옵션",
+          "-o": "경로가 필요합니다",
+        })) {
+          const result = await $`bun run src/index.ts ${invalid} ${flag}`.quiet().nothrow();
+          expect(result.exitCode).toBe(1);
+          expect(result.stdout.toString()).toBe("");
+          expect(result.stderr.toString()).toContain(message);
+        }
+      }
+    }, 15000);
+
     it("존재하지 않는 파일에 대해 오류 코드 1을 반환해야 한다", async () => {
       const result = await $`bun run src/index.ts nonexistent.yaml`.quiet().nothrow();
 

@@ -33,19 +33,22 @@ describe("Error Handler", () => {
   });
 
   describe("EXIT_CODES", () => {
-    it("파일 시스템 오류는 종료 코드 1을 가져야 한다", () => {
-      expect(EXIT_CODES.FILE_NOT_FOUND).toBe(1);
-      expect(EXIT_CODES.FILE_EXISTS).toBe(1);
-      expect(EXIT_CODES.FILE_READ_ERROR).toBe(1);
-    });
-
-    it("OpenAPI 파싱 오류는 종료 코드 2를 가져야 한다", () => {
-      expect(EXIT_CODES.INVALID_OPENAPI).toBe(2);
-      expect(EXIT_CODES.UNSUPPORTED_VERSION).toBe(2);
-    });
-
-    it("출력 오류는 종료 코드 3을 가져야 한다", () => {
-      expect(EXIT_CODES.WRITE_ERROR).toBe(3);
+    const groups = [
+      ["FILE_NOT_FOUND", "FILE_EXISTS", "FILE_READ_ERROR", "UNKNOWN_OPTION", "MISSING_ARGUMENT"],
+      ["INVALID_OPENAPI", "UNSUPPORTED_VERSION"],
+      ["WRITE_ERROR"],
+    ] as const;
+    it("모든 오류 코드의 종료 값은 메시지 및 원인과 독립적이다", () => {
+      expect(Object.keys(EXIT_CODES).sort()).toEqual(groups.flat().sort());
+      for (const [index, codes] of groups.entries()) {
+        for (const code of codes) {
+          for (const cause of [undefined, new Error("inner")]) {
+            const error = new AppError(code, cause?.message ?? "", "help", cause);
+            expect(error.exitCode).toBe(index + 1);
+            expect(error.cause).toBe(cause);
+          }
+        }
+      }
     });
   });
 

@@ -6,7 +6,6 @@
 import { sample as generateSample } from "openapi-sampler";
 import type { OpenAPIV3 } from "openapi-types";
 import type {
-  ApiMetaInfo,
   EndpointInfo,
   HttpMethod,
   ParameterInfo,
@@ -15,8 +14,6 @@ import type {
   SampleInfo,
   SchemaPropertyInfo,
   SecuritySchemeInfo,
-  ServerInfo,
-  TagInfo,
   XlsxData,
 } from "../models/types";
 import { isFileContentType } from "../utils/common";
@@ -24,106 +21,44 @@ import { isFileContentType } from "../utils/common";
 /** 지원하는 HTTP 메서드 목록 */
 const HTTP_METHODS: HttpMethod[] = ["GET", "POST", "PATCH", "PUT", "DELETE", "HEAD", "OPTIONS"];
 
-/**
- * OpenAPI 문서에서 XLSX 생성에 필요한 데이터를 추출합니다.
- *
- * @param document - 파싱된 OpenAPI 문서
- * @returns XLSX 생성용 데이터
- */
+/** $ref를 해소한 문서를 시트와 미리 보기가 공유하는 데이터로 변환한다. */
 export function extractEndpoints(document: OpenAPIV3.Document): XlsxData {
-  return {
-    meta: extractMetaInfo(document),
-    securitySchemes: extractSecuritySchemes(document),
-    endpoints: extractAllEndpoints(document),
-    tags: extractTags(document),
-  };
-}
-
-/**
- * 최상위 태그 정보를 추출합니다.
- */
-function extractTags(document: OpenAPIV3.Document): TagInfo[] {
-  return (document.tags ?? []).map((tag) => ({
-    name: tag.name,
-    description: tag.description,
-  }));
-}
-
-/**
- * API 메타 정보를 추출합니다.
- */
-function extractMetaInfo(document: OpenAPIV3.Document): ApiMetaInfo {
-  const info = document.info;
-  const servers: ServerInfo[] = (document.servers ?? []).map((server) => ({
-    url: server.url,
-    description: server.description,
-  }));
-
-  return {
-    title: info.title,
-    version: info.version,
-    description: info.description ?? "",
-    servers,
-  };
-}
-
-/**
- * 보안 스키마 정보를 추출합니다.
- */
-function extractSecuritySchemes(document: OpenAPIV3.Document): SecuritySchemeInfo[] {
-  const schemes = document.components?.securitySchemes ?? {};
-  const result: SecuritySchemeInfo[] = [];
-
-  for (const [name, schemeOrRef] of Object.entries(schemes)) {
-    // $ref가 해소된 상태이므로 직접 접근
-    const scheme = schemeOrRef as OpenAPIV3.SecuritySchemeObject;
-
-    const schemeInfo: SecuritySchemeInfo = {
-      name,
-      type: scheme.type as SecuritySchemeInfo["type"],
-      description: scheme.description,
-    };
-
-    if (scheme.type === "apiKey") {
-      schemeInfo.in = scheme.in as "query" | "header" | "cookie";
-      schemeInfo.parameterName = scheme.name;
-    } else if (scheme.type === "http") {
-      schemeInfo.scheme = scheme.scheme;
-      schemeInfo.bearerFormat = scheme.bearerFormat;
+  const { title, version, description } = document.info;
+  const endpoints: EndpointInfo[] = [];
+  for (const [path, item] of Object.entries(document.paths ?? {})) {
+    if (!item) continue;
+    for (const method of HTTP_METHODS) {
+      const operation = item[method.toLowerCase() as Lowercase<HttpMethod>];
+      if (operation) endpoints.push(extractEndpointInfo(path, method, operation, item));
     }
-
-    result.push(schemeInfo);
   }
+  return {
+    meta: {
+      title,
+      version,
+      description: description ?? "",
+      servers: (document.servers ?? []).map(({ url, description }) => ({ url, description })),
+    },
+    securitySchemes: Object.entries(document.components?.securitySchemes ?? {}).map(
+      ([name, entry]) => securityScheme(name, entry as OpenAPIV3.SecuritySchemeObject)
+    ),
+    endpoints,
+    tags: (document.tags ?? []).map(({ name, description }) => ({ name, description })),
+  };
+}
 
+function securityScheme(name: string, scheme: OpenAPIV3.SecuritySchemeObject): SecuritySchemeInfo {
+  const result: SecuritySchemeInfo = { name, type: scheme.type, description: scheme.description };
+  if (scheme.type === "apiKey") {
+    result.in = scheme.in as SecuritySchemeInfo["in"];
+    result.parameterName = scheme.name;
+  } else if (scheme.type === "http") {
+    result.scheme = scheme.scheme;
+    result.bearerFormat = scheme.bearerFormat;
+  }
   return result;
 }
 
-/**
- * 모든 엔드포인트를 추출합니다.
- */
-function extractAllEndpoints(document: OpenAPIV3.Document): EndpointInfo[] {
-  const endpoints: EndpointInfo[] = [];
-  const paths = document.paths ?? {};
-
-  for (const [path, pathItem] of Object.entries(paths)) {
-    if (!pathItem) continue;
-
-    for (const method of HTTP_METHODS) {
-      const methodKey = method.toLowerCase() as keyof OpenAPIV3.PathItemObject;
-      const operation = pathItem[methodKey] as OpenAPIV3.OperationObject | undefined;
-
-      if (operation) {
-        endpoints.push(extractEndpointInfo(path, method, operation, pathItem));
-      }
-    }
-  }
-
-  return endpoints;
-}
-
-/**
- * 단일 엔드포인트 정보를 추출합니다.
- */
 function extractEndpointInfo(
   path: string,
   method: HttpMethod,
@@ -131,23 +66,19 @@ function extractEndpointInfo(
   pathItem: OpenAPIV3.PathItemObject
 ): EndpointInfo {
   // operation-level 파라미터가 동일한 path-level 파라미터를 대체합니다.
-  const pathParams = (pathItem.parameters ?? []) as OpenAPIV3.ParameterObject[];
-  const operationParams = (operation.parameters ?? []) as OpenAPIV3.ParameterObject[];
   const paramMap = new Map<string, OpenAPIV3.ParameterObject>();
-  for (const param of pathParams) {
-    paramMap.set(`${param.in}|${param.name}`, param);
+  for (const params of [pathItem.parameters, operation.parameters]) {
+    for (const param of (params ?? []) as OpenAPIV3.ParameterObject[]) {
+      paramMap.set(`${param.in}|${param.name}`, param);
+    }
   }
-  for (const param of operationParams) {
-    paramMap.set(`${param.in}|${param.name}`, param);
-  }
-  const allParams = Array.from(paramMap.values());
 
   return {
     method,
     path,
     summary: operation.summary ?? "",
     description: operation.description ?? "",
-    parameters: allParams.map(extractParameterInfo),
+    parameters: Array.from(paramMap.values(), extractParameterInfo),
     requestBodies: extractAllRequestBodies(
       operation.requestBody as OpenAPIV3.RequestBodyObject | undefined
     ),
@@ -157,27 +88,13 @@ function extractEndpointInfo(
   };
 }
 
-/**
- * 파라미터 정보를 추출합니다.
- */
 function extractParameterInfo(param: OpenAPIV3.ParameterObject): ParameterInfo {
-  const schema = param.schema as OpenAPIV3.SchemaObject | undefined;
-
-  // example 값 추출 (param.example 우선, 그 다음 schema.example)
-  let example: string | undefined;
-  const rawExample = param.example ?? schema?.example;
-  if (rawExample !== undefined) {
-    example = formatParameterExample(param, rawExample);
-  }
-
-  // 배열인 경우 타입을 array<itemType> 형태로 표시
-  let type: string = schema?.type ?? "string";
-  if (schema?.type === "array" && schema.items) {
-    const itemSchema = schema.items as OpenAPIV3.SchemaObject;
-    const itemType = itemSchema.type ?? "string";
-    type = `array<${itemType}>`;
-  }
-
+  const schema = param.schema as Schema | undefined;
+  const example = param.example ?? schema?.example;
+  const type =
+    schema?.type === "array" && schema.items
+      ? `array<${(schema.items as Schema).type ?? "string"}>`
+      : (schema?.type ?? "string");
   return {
     name: param.name,
     in: param.in as ParameterInfo["in"],
@@ -185,40 +102,19 @@ function extractParameterInfo(param: OpenAPIV3.ParameterObject): ParameterInfo {
     type,
     format: schema?.format,
     description: param.description,
-    example,
+    example: example === undefined ? undefined : formatParameterExample(param, example),
   };
 }
 
-/**
- * 파라미터 예시를 적절한 형식으로 포맷합니다.
- * 쿼리스트링 파라미터는 실제 URL 형식(key=value)으로 변환합니다.
- */
-function formatParameterExample(param: OpenAPIV3.ParameterObject, rawExample: unknown): string {
-  // query 파라미터인 경우 key=value 형식으로 변환
-  if (param.in === "query") {
-    // 배열인 경우
-    if (Array.isArray(rawExample)) {
-      const style = param.style ?? "form";
-      const explode = param.explode ?? style === "form";
-
-      if (explode) {
-        // explode=true: name=value1&name=value2
-        return rawExample.map((v) => `${param.name}=${encodeURIComponent(String(v))}`).join("&");
-      }
-      // explode=false: name=value1,value2
-      return `${param.name}=${rawExample.map((v) => encodeURIComponent(String(v))).join(",")}`;
-    }
-    // 단일 값인 경우: name=value
-    return `${param.name}=${encodeURIComponent(String(rawExample))}`;
-  }
-
-  // query가 아닌 경우 (path, header, cookie)
-  if (typeof rawExample === "string") {
-    return rawExample;
-  }
-
-  // 그 외의 경우 JSON 문자열로 변환
-  return JSON.stringify(rawExample);
+function formatParameterExample(param: OpenAPIV3.ParameterObject, example: unknown): string {
+  if (param.in !== "query") return typeof example === "string" ? example : JSON.stringify(example);
+  const key = encodeURIComponent(param.name);
+  const encode = (value: unknown) => encodeURIComponent(String(value));
+  if (!Array.isArray(example)) return `${key}=${encode(example)}`;
+  const explode = param.explode ?? (param.style ?? "form") === "form";
+  return explode
+    ? example.map((v) => `${key}=${encode(v)}`).join("&")
+    : `${key}=${example.map(encode).join(",")}`;
 }
 
 /**
@@ -230,34 +126,43 @@ function extractAllRequestBodies(
 ): RequestBodyInfo[] {
   if (!requestBody?.content) return [];
 
-  const required = requestBody.required ?? false;
-  const result: RequestBodyInfo[] = [];
+  return extractContent(requestBody.content).map((entry) => ({
+    required: requestBody.required ?? false,
+    ...entry,
+  }));
+}
+
+/** 요청·응답에서 파일은 개별로, 나머지는 스키마별로 묶는다. */
+function extractContent(
+  content: OpenAPIV3.RequestBodyObject["content"]
+): Omit<RequestBodyInfo, "required">[] {
+  const result: Omit<RequestBodyInfo, "required">[] = [];
   const grouped = new Map<string, GroupedContentEntry>();
 
-  // 모든 content type 추출
-  for (const [contentType, mediaType] of Object.entries(requestBody.content)) {
-    const entry = buildMediaTypeEntry(mediaType);
+  const entries = Object.entries(content);
+  for (const [contentType, mediaType] of entries) {
+    const schemaObject = mediaType.schema as OpenAPIV3.SchemaObject | undefined;
+    const resolved = schemaObject && resolveComposedSchema(schemaObject);
+    const schema = schemaToString(resolved);
+    const properties = extractSchemaProperties(resolved);
 
     // 파일 관련 content-type은 별도 항목으로 분리
     if (isFileContentType(contentType)) {
-      result.push({
-        required,
-        contentType,
-        schema: entry.schemaText || "(파일)",
-        properties: entry.properties,
-        samples: [], // 파일은 샘플 생성 불가
-      });
+      result.push({ contentType, schema: schema || "(파일)", properties, samples: [] });
       continue;
     }
 
-    const signature = buildSchemaSignature(entry.schemaText, entry.properties);
-    addGroupedEntry(grouped, signature, contentType, entry);
+    const signature = entries.length === 1 ? schema : buildSchemaSignature(schema, properties);
+    let group = grouped.get(signature);
+    if (!group) {
+      group = { contentTypes: [], schema, properties, schemaObject, examples: new Map() };
+      grouped.set(signature, group);
+    }
+    group.contentTypes.push(contentType);
+    collectExamples(group.examples, mediaType);
   }
-
-  // 그룹화된 항목 추가
   for (const entry of grouped.values()) {
     result.push({
-      required,
       contentType: entry.contentTypes.join(", "),
       schema: entry.schema,
       properties: entry.properties,
@@ -268,83 +173,31 @@ function extractAllRequestBodies(
   return result;
 }
 
-/**
- * MediaType에서 examples를 추출합니다.
- */
-function extractMediaTypeExamples(mediaType: OpenAPIV3.MediaTypeObject): Map<string, SampleInfo> {
-  const result = new Map<string, SampleInfo>();
-
-  // 1. examples (named examples) 처리 - 우선순위 높음
-  if (mediaType.examples) {
-    for (const [name, exampleOrRef] of Object.entries(mediaType.examples)) {
-      const example = exampleOrRef as OpenAPIV3.ExampleObject;
-      if (example.value !== undefined) {
-        result.set(name, {
-          name,
-          summary: example.summary,
-          value:
-            typeof example.value === "string"
-              ? example.value
-              : JSON.stringify(example.value, null, 2),
-        });
-      }
-    }
+/** 같은 그룹에서 먼저 나온 이름을 유지하고, 이름 있는 예시가 없을 때만 단일 예시를 사용한다. */
+function collectExamples(target: Map<string, SampleInfo>, media: OpenAPIV3.MediaTypeObject) {
+  const format = (value: unknown) =>
+    typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  let named = false;
+  for (const [name, entry] of Object.entries(media.examples ?? {})) {
+    const { summary, value } = entry as OpenAPIV3.ExampleObject;
+    if (value === undefined) continue;
+    named = true;
+    if (!target.has(name)) target.set(name, { name, summary, value: format(value) });
   }
-
-  // 2. example (단일 예시) 처리 - examples가 없을 때만
-  if (result.size === 0 && mediaType.example !== undefined) {
-    result.set("default", {
-      value:
-        typeof mediaType.example === "string"
-          ? mediaType.example
-          : JSON.stringify(mediaType.example, null, 2),
-    });
+  if (!named && media.example !== undefined && !target.has("default")) {
+    target.set("default", { value: format(media.example) });
   }
-
-  return result;
 }
 
-/**
- * 응답 정보 목록을 추출합니다.
- * 같은 status code 내에서 스키마가 다른 content-type은 별도 항목으로 분리합니다.
- * application/octet-stream, multipart/* 는 파일로 별도 분리합니다.
- */
 function extractResponsesInfo(responses: OpenAPIV3.ResponsesObject): ResponseInfo[] {
-  const result: ResponseInfo[] = [];
-
-  for (const [statusCode, responseOrRef] of Object.entries(responses)) {
-    const response = responseOrRef as OpenAPIV3.ResponseObject;
-    const description = response.description ?? "";
-
-    const contentEntries = response.content ? Object.entries(response.content) : [];
-
-    // content가 없는 경우 (예: 204 No Content)
-    if (contentEntries.length === 0) {
-      result.push({
-        statusCode,
-        description,
-        properties: [],
-        samples: [],
-      });
-      continue;
-    }
-
-    const grouped = groupResponseContentEntries(contentEntries, result, statusCode, description);
-
-    // 그룹별로 ResponseInfo 생성
-    for (const entry of grouped.values()) {
-      result.push({
-        statusCode,
-        description,
-        contentType: entry.contentTypes.join(", "),
-        schema: entry.schema,
-        properties: entry.properties,
-        samples: resolveSamples(entry),
-      });
-    }
-  }
-
-  return result;
+  return Object.entries(responses).flatMap<ResponseInfo>(([statusCode, entry]) => {
+    const { description, content } = entry as OpenAPIV3.ResponseObject;
+    const meta = { statusCode, description: description ?? "" };
+    const bodies = content ? extractContent(content) : [];
+    return bodies.length
+      ? bodies.map((body) => ({ ...meta, ...body }))
+      : [{ ...meta, properties: [], samples: [] }];
+  });
 }
 
 type GroupedContentEntry = {
@@ -355,328 +208,124 @@ type GroupedContentEntry = {
   examples: Map<string, SampleInfo>;
 };
 
-type MediaTypeEntry = {
-  schemaText: string;
-  properties: SchemaPropertyInfo[];
-  schemaObject?: OpenAPIV3.SchemaObject;
-  examples: Map<string, SampleInfo>;
-};
-
-function buildMediaTypeEntry(mediaType: OpenAPIV3.MediaTypeObject): MediaTypeEntry {
-  const schema = mediaType?.schema as OpenAPIV3.SchemaObject | undefined;
-  return {
-    schemaText: schemaToString(schema),
-    properties: extractSchemaProperties(schema),
-    schemaObject: schema,
-    examples: extractMediaTypeExamples(mediaType),
-  };
-}
-
-function addGroupedEntry(
-  grouped: Map<string, GroupedContentEntry>,
-  signature: string,
-  contentType: string,
-  entry: MediaTypeEntry
-): void {
-  const existing = grouped.get(signature);
-  if (existing) {
-    existing.contentTypes.push(contentType);
-    mergeExamples(existing.examples, entry.examples);
-    return;
+function resolveSamples({ examples, schemaObject }: GroupedContentEntry): SampleInfo[] {
+  if (examples.size) return [...examples.values()];
+  if (!schemaObject) return [];
+  try {
+    const value = JSON.stringify(
+      generateSample(schemaObject as Parameters<typeof generateSample>[0]),
+      null,
+      2
+    );
+    return value ? [{ value }] : [];
+  } catch {
+    // 자동 예시를 만들 수 없어도 문서 변환은 계속한다.
+    return [];
   }
-
-  grouped.set(signature, {
-    contentTypes: [contentType],
-    schema: entry.schemaText,
-    properties: entry.properties,
-    schemaObject: entry.schemaObject,
-    examples: entry.examples,
-  });
-}
-
-function mergeExamples(target: Map<string, SampleInfo>, source: Map<string, SampleInfo>): void {
-  for (const [name, sample] of source) {
-    if (!target.has(name)) {
-      target.set(name, sample);
-    }
-  }
-}
-
-function resolveSamples(entry: GroupedContentEntry): SampleInfo[] {
-  const samples = Array.from(entry.examples.values());
-  if (samples.length > 0) {
-    return samples;
-  }
-
-  const generated = generateSampleJson(entry.schemaObject);
-  return generated ? [{ value: generated }] : [];
-}
-
-function groupResponseContentEntries(
-  contentEntries: [string, OpenAPIV3.MediaTypeObject][],
-  result: ResponseInfo[],
-  statusCode: string,
-  description: string
-): Map<string, GroupedContentEntry> {
-  const grouped = new Map<string, GroupedContentEntry>();
-
-  for (const [contentType, mediaType] of contentEntries) {
-    const entry = buildMediaTypeEntry(mediaType);
-
-    if (isFileContentType(contentType)) {
-      result.push({
-        statusCode,
-        description,
-        contentType,
-        schema: entry.schemaText || "(파일)",
-        properties: entry.properties,
-        samples: [],
-      });
-      continue;
-    }
-
-    const signature = buildSchemaSignature(entry.schemaText, entry.properties);
-    addGroupedEntry(grouped, signature, contentType, entry);
-  }
-
-  return grouped;
 }
 
 function buildSchemaSignature(schema: string, properties: SchemaPropertyInfo[]): string {
-  const normalized = [...properties].sort((a, b) => {
-    if (a.name !== b.name) return a.name.localeCompare(b.name);
-    if (a.type !== b.type) return a.type.localeCompare(b.type);
-    return (a.format ?? "").localeCompare(b.format ?? "");
-  });
-  const parts = normalized.map((prop) => {
-    const base = [
-      prop.name,
-      prop.type,
-      prop.format ?? "",
-      prop.required ? "1" : "0",
-      prop.description ?? "",
-    ].join("|");
-    if (prop.children && prop.children.length > 0) {
-      return `${base}[${buildSchemaSignature("", prop.children)}]`;
-    }
-    return base;
-  });
-  return `${schema}::${parts.join("||")}`;
+  // 구분자 문자가 속성 값에 있어도 필드 경계를 보존한다.
+  function normalize(fields: SchemaPropertyInfo[]): unknown[] {
+    return [...fields]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map(({ name, type, format, required, description, children }) => [
+        name,
+        type,
+        format ?? "",
+        required,
+        description ?? "",
+        children && normalize(children),
+      ]);
+  }
+  return JSON.stringify([schema, normalize(properties)]);
 }
 
 /** 중첩 스키마 추출 최대 깊이 */
 const MAX_SCHEMA_DEPTH = 5;
 
-/**
- * 조합 스키마의 하위 스키마 목록을 추출합니다.
- */
-function getComposedSubSchemas(schema: OpenAPIV3.SchemaObject): OpenAPIV3.SchemaObject[] {
-  return [
-    ...((schema.allOf ?? []) as OpenAPIV3.SchemaObject[]),
-    ...((schema.oneOf ?? []) as OpenAPIV3.SchemaObject[]),
-    ...((schema.anyOf ?? []) as OpenAPIV3.SchemaObject[]),
-  ];
-}
-
-/**
- * 해소된 하위 스키마를 병합 대상에 반영합니다.
- * mergeRequired가 false이면 required 필드를 병합하지 않습니다 (oneOf/anyOf).
- */
-function mergeResolvedSubSchema(
-  resolved: OpenAPIV3.SchemaObject,
-  target: {
-    properties: Record<string, OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject>;
-    required: string[];
-    type: string | undefined;
-    items: OpenAPIV3.ArraySchemaObject["items"] | undefined;
-  },
-  mergeRequired: boolean
-): void {
-  if (resolved.properties) {
-    Object.assign(target.properties, resolved.properties);
-  }
-  if (mergeRequired && resolved.required) {
-    target.required.push(...resolved.required);
-  }
-  target.type ??= resolved.type;
-  target.items ??= "items" in resolved ? resolved.items : undefined;
-}
-
-/** 조합 스키마 해소 최대 깊이 */
 const MAX_COMPOSED_DEPTH = 10;
+type Schema = OpenAPIV3.SchemaObject;
 
-/**
- * allOf, oneOf, anyOf 조합 스키마를 병합하여 단일 스키마로 해소합니다.
- * allOf의 required만 병합하고, oneOf/anyOf의 required는 무시합니다.
- * 반환 시 조합 키워드(allOf/oneOf/anyOf)를 제거하여 재병합을 방지합니다.
- */
-function resolveComposedSchema(schema: OpenAPIV3.SchemaObject, depth = 0): OpenAPIV3.SchemaObject {
-  const composed = getComposedSubSchemas(schema);
-  if (composed.length === 0 || depth > MAX_COMPOSED_DEPTH) return schema;
-
-  const target = {
-    properties: { ...(schema.properties ?? {}) } as Record<
-      string,
-      OpenAPIV3.SchemaObject | OpenAPIV3.ReferenceObject
-    >,
-    required: [...(schema.required ?? [])],
-    type: schema.type as string | undefined,
-    items: ("items" in schema ? schema.items : undefined) as
-      | OpenAPIV3.ArraySchemaObject["items"]
-      | undefined,
-  };
-
-  // allOf: required 병합
-  for (const sub of (schema.allOf ?? []) as OpenAPIV3.SchemaObject[]) {
-    mergeResolvedSubSchema(resolveComposedSchema(sub, depth + 1), target, true);
-  }
-  // oneOf/anyOf: required 무시 (대안 중 하나의 required가 전체에 적용되면 과도하게 엄격)
-  for (const sub of [
-    ...((schema.oneOf ?? []) as OpenAPIV3.SchemaObject[]),
-    ...((schema.anyOf ?? []) as OpenAPIV3.SchemaObject[]),
-  ]) {
-    mergeResolvedSubSchema(resolveComposedSchema(sub, depth + 1), target, false);
-  }
-
-  // 조합 키워드를 제거하여 재호출 시 재병합 방지
-  const { allOf: _allOf, oneOf: _oneOf, anyOf: _anyOf, ...rest } = schema;
-
-  return {
-    ...rest,
-    ...(target.type ? { type: target.type } : {}),
-    ...(Object.keys(target.properties).length > 0 ? { properties: target.properties } : {}),
-    ...(target.required.length > 0 ? { required: [...new Set(target.required)] } : {}),
-    ...(target.items ? { items: target.items } : {}),
-  } as OpenAPIV3.SchemaObject;
-}
-
-/**
- * 배열 속성의 children을 추출합니다.
- */
-function extractArrayChildren(
-  propSchema: OpenAPIV3.SchemaObject,
-  depth: number
-): SchemaPropertyInfo[] | undefined {
-  if (propSchema.type !== "array" || !propSchema.items) return undefined;
-
-  const itemSchema = resolveComposedSchema(propSchema.items as OpenAPIV3.SchemaObject);
-  const itemType = itemSchema.type ?? "object";
-
-  if (itemType === "object" && itemSchema.properties) {
-    return extractSchemaProperties(itemSchema, depth + 1);
-  }
-  return undefined;
-}
-
-/**
- * 중첩 객체 속성의 children을 추출합니다.
- */
-function extractObjectChildren(
-  propSchema: OpenAPIV3.SchemaObject,
-  depth: number
-): SchemaPropertyInfo[] | undefined {
-  const isObject = propSchema.type === "object" || !propSchema.type;
-  if (isObject && propSchema.properties) {
-    return extractSchemaProperties(propSchema, depth + 1);
-  }
-  return undefined;
-}
-
-/**
- * 스키마에서 속성 정보를 추출합니다.
- * 중첩된 object 및 array<object> 스키마를 재귀적으로 추출합니다.
- * allOf, oneOf, anyOf 조합 스키마도 지원합니다.
- */
-function extractSchemaProperties(
-  schema: OpenAPIV3.SchemaObject | undefined,
-  depth = 0
-): SchemaPropertyInfo[] {
-  if (!schema || depth > MAX_SCHEMA_DEPTH) return [];
-
-  const resolved = resolveComposedSchema(schema);
-  const properties: SchemaPropertyInfo[] = [];
-
-  // 객체 타입인 경우 properties 추출
-  if (resolved.properties) {
-    const requiredFields = new Set(resolved.required ?? []);
-    for (const [name, propSchemaOrRef] of Object.entries(resolved.properties)) {
-      const propSchema = propSchemaOrRef as OpenAPIV3.SchemaObject;
-      properties.push(extractSingleProperty(name, propSchema, requiredFields, depth));
+// 속성명은 __proto__ 등 객체의 내장 이름도 허용한다.
+function resolveComposedSchema(schema: Schema, depth = 0): Schema {
+  if (
+    depth > MAX_COMPOSED_DEPTH ||
+    !(schema.allOf?.length || schema.oneOf?.length || schema.anyOf?.length)
+  )
+    return schema;
+  const { allOf, oneOf, anyOf, ...rest } = schema;
+  const properties: NonNullable<Schema["properties"]> = Object.assign(
+    Object.create(null),
+    schema.properties
+  );
+  const required = new Set(schema.required);
+  let type = schema.type;
+  let items = "items" in schema ? schema.items : undefined;
+  function merge(branches: Schema["allOf"], inheritRequired: boolean) {
+    for (const branch of branches ?? []) {
+      const sub = resolveComposedSchema(branch as Schema, depth + 1);
+      Object.assign(properties, sub.properties);
+      // 대안의 필수 속성을 전체 스키마에 적용하지 않는다.
+      if (inheritRequired)
+        sub.required?.forEach((name) => {
+          required.add(name);
+        });
+      type ??= sub.type;
+      if ("items" in sub) items ??= sub.items;
     }
   }
-
-  // 배열 타입인 경우 items 스키마 표시
-  if (resolved.type === "array" && resolved.items) {
-    properties.push(extractArrayItemsProperty(resolved.items as OpenAPIV3.SchemaObject, depth));
-  }
-
-  return properties;
+  merge(allOf, true);
+  merge(oneOf, false);
+  merge(anyOf, false);
+  return {
+    ...rest,
+    ...(type ? { type } : {}),
+    ...(Object.keys(properties).length ? { properties } : {}),
+    ...(required.size ? { required: [...required] } : {}),
+    ...(items ? { items } : {}),
+  } as Schema;
 }
 
-/**
- * 단일 속성 정보를 추출합니다.
- */
-function extractSingleProperty(
-  name: string,
-  propSchema: OpenAPIV3.SchemaObject,
-  requiredFields: Set<string>,
-  depth: number
+function extractSchemaProperties(schema: Schema | undefined, depth = 0): SchemaPropertyInfo[] {
+  if (!schema || depth > MAX_SCHEMA_DEPTH) return [];
+  const required = new Set(schema.required);
+  const fields = Object.entries(schema.properties ?? {}).map(([name, property]) =>
+    fieldInfo(property as Schema, depth, { name, required: required.has(name) })
+  );
+  // 최상위 배열의 항목만 별도 행으로 표시한다.
+  if (schema.type === "array" && schema.items)
+    fields.push(fieldInfo(schema.items as Schema, depth));
+  return fields;
+}
+
+function fieldInfo(
+  schema: Schema,
+  depth: number,
+  property?: { name: string; required: boolean }
 ): SchemaPropertyInfo {
-  const resolved = resolveComposedSchema(propSchema);
-  let type: string = resolved.type ?? "object";
-  if (resolved.type === "array" && resolved.items) {
-    const itemSchema = resolveComposedSchema(resolved.items as OpenAPIV3.SchemaObject);
-    type = `array<${itemSchema.type ?? "object"}>`;
-  }
-
-  const children = extractArrayChildren(resolved, depth) ?? extractObjectChildren(resolved, depth);
-
-  const prop: SchemaPropertyInfo = {
-    name,
-    type,
-    format: resolved.format,
-    required: requiredFields.has(name),
-    description: resolved.description,
+  const field = resolveComposedSchema(schema);
+  const item =
+    property && field.type === "array" && field.items
+      ? resolveComposedSchema(field.items as Schema)
+      : undefined;
+  const nested = item ?? field;
+  const result: SchemaPropertyInfo = {
+    name: property?.name ?? "(items)",
+    type: item ? `array<${item.type ?? "object"}>` : (field.type ?? "object"),
+    format: field.format,
+    required: property?.required ?? false,
+    description: field.description,
   };
-
-  if (children && children.length > 0) {
-    prop.children = children;
+  if ((nested.type ?? "object") === "object" && nested.properties) {
+    const children = extractSchemaProperties(nested, depth + 1);
+    if (children.length) result.children = children;
   }
-
-  return prop;
+  return result;
 }
 
-/**
- * 배열의 items 속성 정보를 추출합니다.
- */
-function extractArrayItemsProperty(
-  itemSchema: OpenAPIV3.SchemaObject,
-  depth: number
-): SchemaPropertyInfo {
-  const resolved = resolveComposedSchema(itemSchema);
-  const prop: SchemaPropertyInfo = {
-    name: "(items)",
-    type: resolved.type ?? "object",
-    format: resolved.format,
-    required: false,
-    description: resolved.description,
-  };
-
-  const children = extractObjectChildren(resolved, depth);
-  if (children && children.length > 0) {
-    prop.children = children;
-  }
-
-  return prop;
-}
-
-/**
- * 스키마를 문자열로 변환합니다.
- */
-function schemaToString(schema: OpenAPIV3.SchemaObject | undefined): string {
-  if (!schema) return "";
-
-  const resolved = resolveComposedSchema(schema);
+function schemaToString(resolved: Schema | undefined): string {
+  if (!resolved) return "";
 
   if (resolved.type === "array") {
     // items가 없거나 잘못된 경우에도 안전하게 처리
@@ -697,20 +346,4 @@ function schemaToString(schema: OpenAPIV3.SchemaObject | undefined): string {
   }
 
   return resolved.type ?? "unknown";
-}
-
-/**
- * 스키마에서 샘플 JSON 문자열을 생성합니다.
- */
-function generateSampleJson(schema: OpenAPIV3.SchemaObject | undefined): string | undefined {
-  if (!schema) return undefined;
-
-  try {
-    // openapi-sampler는 JSONSchema7 타입을 기대하지만, OpenAPI 스키마와 호환됨
-    const sample = generateSample(schema as Parameters<typeof generateSample>[0]);
-    return JSON.stringify(sample, null, 2);
-  } catch {
-    // 샘플 생성 실패 시 undefined 반환
-    return undefined;
-  }
 }

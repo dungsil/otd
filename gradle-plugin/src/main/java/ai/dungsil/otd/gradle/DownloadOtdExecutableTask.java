@@ -7,10 +7,8 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -139,8 +137,8 @@ public abstract class DownloadOtdExecutableTask extends DefaultTask {
                 throw new GradleException("Downloaded OTD executable is empty: " + source);
             }
 
-            moveIntoPlace(temporary, destination);
-            writeSourceMetadata(sourceMetadata, source);
+            AtomicFiles.replace(temporary, destination);
+            Files.writeString(sourceMetadata, source);
             markExecutable(destination);
         } catch (InterruptedException error) {
             Thread.currentThread().interrupt();
@@ -161,33 +159,11 @@ public abstract class DownloadOtdExecutableTask extends DefaultTask {
         return Files.isRegularFile(destination)
                 && Files.size(destination) > 0
                 && Files.isRegularFile(sourceMetadata)
-                && Files.readString(sourceMetadata, StandardCharsets.UTF_8).equals(source);
-    }
-
-    private static void writeSourceMetadata(Path sourceMetadata, String source) throws IOException {
-        Files.writeString(
-                sourceMetadata,
-                source,
-                StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE,
-                StandardOpenOption.TRUNCATE_EXISTING,
-                StandardOpenOption.WRITE);
+                && Files.readString(sourceMetadata).equals(source);
     }
 
     private static Path sourceMetadataPath(Path destination) {
         return destination.resolveSibling(destination.getFileName() + ".source-url");
-    }
-
-    private static void moveIntoPlace(Path source, Path destination) throws IOException {
-        try {
-            Files.move(
-                    source,
-                    destination,
-                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        } catch (AtomicMoveNotSupportedException ignored) {
-            Files.move(source, destination, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        }
     }
 
     private static void markExecutable(Path executable) {

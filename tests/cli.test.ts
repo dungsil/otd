@@ -103,6 +103,21 @@ describe("CLI Commands", () => {
   });
 
   describe("version/build metadata resolution", () => {
+    it("uses the highest-priority supplied metadata for every source combination", () => {
+      const versions = ["definedVersion", "envVersion", "npmPackageVersion", "packageVersion"];
+      const dates = ["definedBuildDate", "envBuildDate", "fallbackBuildDate"];
+      for (const [keys, resolve, fallback] of [
+        [versions, resolveVersion, "1.0.0"],
+        [dates, resolveBuildDate, "development"],
+      ] as const) {
+        for (let mask = 0; mask < 2 ** keys.length; mask++) {
+          const selected = keys.filter((_, index) => mask & (1 << index));
+          const params = Object.fromEntries(selected.map((key) => [key, key]).reverse());
+          expect(resolve(params)).toBe(selected[0] ?? fallback);
+        }
+      }
+    });
+
     const tempDirs: string[] = [];
 
     afterEach(() => {

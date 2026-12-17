@@ -7,6 +7,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Base64;
+import java.util.List;
 import java.util.Set;
 import org.gradle.api.GradleException;
 import org.gradle.api.Project;
@@ -104,6 +106,30 @@ class GenerateApiDocumentTaskTest {
         addInput("SERVICE.yaml");
 
         assertThrows(GradleException.class, task::getGeneratedDocuments);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"one.xlsx", "API.XLSX", "한글.xlsx"})
+    void rejectsOutputThatWouldReplaceItsInput(String name) throws IOException {
+        addInput(name);
+        task.getOutputDirectory().fileValue(projectDirectory.toFile());
+        task.getOutputFileName().set(name);
+        assertThrows(GradleException.class, task::getGeneratedDocuments);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"../outside.xlsx", "notes.txt", "sub/../other.xlsx", ".openapi-to-document.outputs"})
+    void validatesEntireManifestBeforeDeletingAnything(String invalid) throws IOException {
+        addInput("openapi.json");
+        task.getOtdExecutable().fileValue(projectDirectory.resolve("openapi.json").toFile());
+        Path manifest = task.getOutputManifest().toPath();
+        Files.createDirectories(manifest.getParent());
+        Path previous = Files.writeString(outputPath("old.xlsx"), "previous");
+        Files.write(manifest, List.of("old.xlsx", invalid).stream()
+                .map(name -> Base64.getUrlEncoder().withoutPadding().encodeToString(name.getBytes(StandardCharsets.UTF_8)))
+                .toList());
+        assertThrows(GradleException.class, task::generate);
+        assertEquals("previous", Files.readString(previous));
     }
 
     private void addInput(String fileName) throws IOException {
