@@ -4,6 +4,9 @@
  */
 
 import { describe, expect, it } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { AppError } from "../src/models/types";
 import { parseOpenApi } from "../src/parser/openapi-parser";
 
@@ -46,8 +49,18 @@ describe("OpenAPI Parser", () => {
     });
 
     it("잘못된 형식의 파일에 대해 AppError를 던져야 한다", async () => {
-      // 잘못된 형식 파일이 필요한 경우 별도 픽스처 생성
-      // 현재는 건너뜀
+      const dir = await mkdtemp(join(tmpdir(), "otd-invalid-"));
+      try {
+        for (const ext of ["yaml", "json"]) {
+          const path = join(dir, `invalid.${ext}`);
+          for (const input of ["{", "[1,", "openapi: ["]) {
+            await writeFile(path, input);
+            await expect(parseOpenApi(path)).rejects.toMatchObject({ code: "INVALID_OPENAPI" });
+          }
+        }
+      } finally {
+        await rm(dir, { recursive: true });
+      }
     });
 
     it("servers 정보가 파싱되어야 한다", async () => {

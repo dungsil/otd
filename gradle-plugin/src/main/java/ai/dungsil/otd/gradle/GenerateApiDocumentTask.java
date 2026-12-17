@@ -1,22 +1,21 @@
 package ai.dungsil.otd.gradle;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import java.io.File;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
 import org.gradle.api.DefaultTask;
@@ -30,8 +29,8 @@ import org.gradle.api.tasks.Input;
 import org.gradle.api.tasks.InputFile;
 import org.gradle.api.tasks.InputFiles;
 import org.gradle.api.tasks.Internal;
-import org.gradle.api.tasks.OutputFiles;
 import org.gradle.api.tasks.OutputFile;
+import org.gradle.api.tasks.OutputFiles;
 import org.gradle.api.tasks.PathSensitive;
 import org.gradle.api.tasks.PathSensitivity;
 import org.gradle.api.tasks.TaskAction;
@@ -41,307 +40,178 @@ import org.gradle.work.DisableCachingByDefault;
 /** OpenAPI 입력을 XLSX 명세서로 변환하는 태스크 */
 @DisableCachingByDefault(because = "OTD embeds creation metadata in generated workbooks")
 public abstract class GenerateApiDocumentTask extends DefaultTask {
-    private static final String OUTPUT_MANIFEST_FILE_NAME = ".openapi-to-document.outputs";
     private final ExecOperations execOperations;
 
-    /**
-     * 변환 태스크 생성
-     *
-     * @param execOperations Gradle 프로세스 실행 서비스
-     */
+    /** 변환 태스크 생성
+     * @param execOperations Gradle 프로세스 실행 서비스 */
     @Inject
     public GenerateApiDocumentTask(ExecOperations execOperations) {
         this.execOperations = execOperations;
         getOutputs().upToDateWhen(ignored -> openApiInputsHaveNoReferences());
     }
 
-    /**
-     * OpenAPI 입력 파일
-     *
-     * @return 변환할 OpenAPI JSON 또는 YAML 파일 모음
-     */
-    @InputFiles
-    @PathSensitive(PathSensitivity.RELATIVE)
+    /** {@return 변환할 OpenAPI JSON 또는 YAML 파일 모음} */
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE)
     public abstract ConfigurableFileCollection getOpenApiFiles();
 
-    /**
-     * 생성 문서 출력 디렉터리
-     *
-     * @return XLSX 문서 출력 디렉터리
-     */
-    @Internal
-    public abstract DirectoryProperty getOutputDirectory();
+    /** {@return XLSX 문서 출력 디렉터리} */
+    @Internal public abstract DirectoryProperty getOutputDirectory();
 
-    /**
-     * 단일 입력의 출력 파일명
-     *
-     * @return 선택적 XLSX 출력 파일명
-     */
-    @Internal
-    public abstract Property<String> getOutputFileName();
+    /** {@return 단일 입력의 선택적 XLSX 출력 파일명} */
+    @Internal public abstract Property<String> getOutputFileName();
 
-    /**
-     * OTD 실행 파일
-     *
-     * @return 변환에 사용할 OTD 실행 파일
-     */
-    @InputFile
-    @PathSensitive(PathSensitivity.NONE)
+    /** {@return 변환에 사용할 OTD 실행 파일} */
+    @InputFile @PathSensitive(PathSensitivity.NONE)
     public abstract RegularFileProperty getOtdExecutable();
 
-    /**
-     * OTD 실행 접두 인수
-     *
-     * @return 실행 파일 경로 뒤에 삽입할 인수
-     */
-    @Input
-    public abstract ListProperty<String> getExecutableArgs();
+    /** {@return 실행 파일 경로 뒤에 삽입할 인수} */
+    @Input public abstract ListProperty<String> getExecutableArgs();
 
-    /**
-     * 예상 생성 문서
-     * <p>
-     * 입력별 출력 파일명을 결정하고 중복 목적지와 잘못된 파일명을 검증한다.
-     *
-     * @return 태스크가 생성할 XLSX 파일 집합
-     * @throws GradleException 입력과 출력 파일명 조합이 유효하지 않은 경우
-     */
+    /** {@return 입력별 중복과 경로를 검증한 XLSX 파일 집합} */
     @OutputFiles
     public Set<File> getGeneratedDocuments() {
-        return createConversionPlan().values().stream()
-                .map(Path::toFile)
-                .collect(Collectors.toUnmodifiableSet());
+        return createConversionPlan().values().stream().map(Path::toFile).collect(Collectors.toUnmodifiableSet());
     }
 
-    /**
-     * 이전 실행의 생성 문서 목록
-     *
-     * @return 태스크가 관리하는 출력 manifest 파일
-     */
+    /** {@return 이전 실행에서 생성한 문서 목록} */
     @OutputFile
     public File getOutputManifest() {
-        return getOutputDirectory()
-                .file(OUTPUT_MANIFEST_FILE_NAME)
-                .get()
-                .getAsFile();
+        return getOutputDirectory().file(".openapi-to-document.outputs").get().getAsFile();
     }
 
-    /**
-     * API 명세서 생성
-     * <p>
-     * 구성된 OpenAPI 입력마다 OTD를 한 번 실행한다. 기존 출력은 제거하며 실행 후 새 비어 있지
-     * 않은 파일이 생성되었는지 검증한다.
-     *
-     * @throws GradleException 입력, 실행 파일 또는 생성 결과가 유효하지 않은 경우
-     */
+    /** 기존 출력을 제거한 후 입력마다 새 문서가 생성되었는지 검증한다. */
     @TaskAction
     public void generate() {
-        Map<Path, Path> conversions = createConversionPlan();
-        if (conversions.isEmpty()) {
-            throw new GradleException(
-                    "No OpenAPI files were configured. Apply org.springdoc.openapi-gradle-plugin "
-                            + "or add files to openApiDocument.openApiFiles.");
+        Map<Path, Path> plan = createConversionPlan();
+        if (plan.isEmpty()) {
+            throw new GradleException("No OpenAPI files were configured. Apply org.springdoc.openapi-gradle-plugin "
+                    + "or add files to openApiDocument.openApiFiles.");
         }
-
-        Path executable = getOtdExecutable().get().getAsFile().toPath();
-        if (!java.nio.file.Files.isRegularFile(executable)) {
-            throw new GradleException("OTD executable is not a file: " + executable);
+        Path executable = getOtdExecutable().get().getAsFile().toPath().toAbsolutePath().normalize();
+        if (!Files.isRegularFile(executable)) throw new GradleException("OTD executable is not a file: " + executable);
+        Path manifest = getOutputManifest().toPath().toAbsolutePath().normalize();
+        Set<Path> protectedFiles = new HashSet<>(plan.keySet());
+        protectedFiles.add(executable);
+        Set<Path> outputs = Set.copyOf(plan.values());
+        if (protectedFiles.contains(manifest) || outputs.contains(executable)) {
+            throw new GradleException("Generated files must not replace inputs or the OTD executable");
         }
-
-        Path outputDirectory = getOutputDirectory()
-                .get()
-                .getAsFile()
-                .toPath()
-                .toAbsolutePath()
-                .normalize();
+        for (Path input : plan.keySet()) {
+            if (!Files.isRegularFile(input)) throw new GradleException("OpenAPI input is not a file: " + input);
+        }
         try {
-            java.nio.file.Files.createDirectories(outputDirectory);
-        } catch (IOException error) {
-            throw new GradleException("Unable to create output directory " + outputDirectory, error);
-        }
-
-        Set<Path> currentOutputs = new LinkedHashSet<>(conversions.values());
-        deleteObsoleteOutputs(outputDirectory, currentOutputs);
-        for (Map.Entry<Path, Path> conversion : conversions.entrySet()) {
-            Path output = conversion.getValue();
-            deleteExistingOutput(output);
-            runOtd(conversion.getKey(), output);
-            try {
-                if (!java.nio.file.Files.isRegularFile(output)
-                        || java.nio.file.Files.size(output) == 0) {
+            Files.createDirectories(manifest.getParent());
+            removeObsolete(manifest, outputs, protectedFiles);
+            for (var entry : plan.entrySet()) {
+                Path output = entry.getValue();
+                Files.deleteIfExists(output);
+                getLogger().lifecycle("Generating API document {}", output);
+                execOperations.exec(spec -> {
+                    spec.executable(executable.toString());
+                    spec.args(getExecutableArgs().get());
+                    spec.args(entry.getKey().toString(), "--output", output.toString(), "--force");
+                });
+                if (!Files.isRegularFile(output) || Files.size(output) == 0) {
                     throw new GradleException("OTD did not create the expected document: " + output);
                 }
-            } catch (IOException error) {
-                throw new GradleException("Unable to inspect generated document " + output, error);
             }
-        }
-        writeOutputManifest(outputDirectory, currentOutputs);
-    }
-
-    private static void deleteExistingOutput(Path output) {
-        try {
-            java.nio.file.Files.deleteIfExists(output);
+            writeManifest(manifest, outputs);
         } catch (IOException error) {
-            throw new GradleException("Unable to remove existing document " + output, error);
+            throw new GradleException("Unable to generate documents in " + manifest.getParent(), error);
         }
     }
 
     private boolean openApiInputsHaveNoReferences() {
-        for (File input : getOpenApiFiles().getFiles()) {
-            try {
-                if (java.nio.file.Files.readString(input.toPath(), StandardCharsets.UTF_8)
-                        .contains("$ref")) {
-                    return false;
-                }
-            } catch (IOException error) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static void deleteObsoleteOutputs(Path outputDirectory, Set<Path> currentOutputs) {
-        Path manifest = outputDirectory.resolve(OUTPUT_MANIFEST_FILE_NAME);
-        if (!java.nio.file.Files.isRegularFile(manifest)) {
-            return;
-        }
-
         try {
-            for (String encodedName : java.nio.file.Files.readAllLines(manifest, StandardCharsets.UTF_8)) {
-                String fileName = new String(
-                        Base64.getUrlDecoder().decode(encodedName), StandardCharsets.UTF_8);
-                Path previousOutput = outputDirectory.resolve(fileName).normalize();
-                if (!outputDirectory.equals(previousOutput.getParent())) {
-                    throw new GradleException("Invalid generated document manifest entry: " + fileName);
-                }
-                if (!currentOutputs.contains(previousOutput)) {
-                    java.nio.file.Files.deleteIfExists(previousOutput);
-                }
+            for (File input : getOpenApiFiles()) {
+                if (Files.readString(input.toPath()).contains("$ref")) return false;
             }
-        } catch (IOException | IllegalArgumentException error) {
-            throw new GradleException("Unable to reconcile generated documents in " + outputDirectory, error);
-        }
-    }
-
-    private static void writeOutputManifest(Path outputDirectory, Set<Path> currentOutputs) {
-        Path manifest = outputDirectory.resolve(OUTPUT_MANIFEST_FILE_NAME);
-        Path temporary = manifest.resolveSibling(
-                manifest.getFileName() + "." + UUID.randomUUID() + ".tmp");
-        List<String> entries = currentOutputs.stream()
-                .map(path -> path.getFileName().toString())
-                .sorted()
-                .map(name -> Base64.getUrlEncoder()
-                        .withoutPadding()
-                        .encodeToString(name.getBytes(StandardCharsets.UTF_8)))
-                .toList();
-
-        try {
-            java.nio.file.Files.write(temporary, entries, StandardCharsets.UTF_8);
-            try {
-                java.nio.file.Files.move(
-                        temporary,
-                        manifest,
-                        StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING);
-            } catch (AtomicMoveNotSupportedException ignored) {
-                java.nio.file.Files.move(temporary, manifest, StandardCopyOption.REPLACE_EXISTING);
-            }
+            return true;
         } catch (IOException error) {
-            throw new GradleException("Unable to record generated documents in " + outputDirectory, error);
-        } finally {
-            try {
-                java.nio.file.Files.deleteIfExists(temporary);
-            } catch (IOException ignored) {
-                // 다음 실행에서 교체할 수 있으므로 임시 manifest를 유지한다.
+            return false;
+        }
+    }
+
+    // 전체 목록을 검증하기 전에는 이전 문서를 하나도 삭제하지 않는다.
+    private static void removeObsolete(Path manifest, Set<Path> outputs, Set<Path> protectedFiles) throws IOException {
+        if (!Files.isRegularFile(manifest)) return;
+        Set<Path> obsolete = new HashSet<>();
+        try {
+            for (String encoded : Files.readAllLines(manifest)) {
+                String name = new String(Base64.getUrlDecoder().decode(encoded), UTF_8);
+                if (!encode(name).equals(encoded) || !normalizeOutputName(name).equals(name)) {
+                    throw new GradleException("Invalid generated document manifest entry: " + name);
+                }
+                Path previous = manifest.resolveSibling(name);
+                if (protectedFiles.contains(previous) || Files.isDirectory(previous)) {
+                    throw new GradleException("Invalid generated document manifest entry: " + name);
+                }
+                if (!outputs.contains(previous)) obsolete.add(previous);
             }
+        } catch (IllegalArgumentException error) {
+            throw new GradleException("Invalid generated document manifest: " + manifest, error);
+        }
+        for (Path path : obsolete) Files.deleteIfExists(path);
+    }
+
+    private static String encode(String name) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(name.getBytes(UTF_8));
+    }
+
+    private static void writeManifest(Path manifest, Set<Path> outputs) throws IOException {
+        List<String> entries = outputs.stream().map(path -> path.getFileName().toString())
+                .sorted().map(GenerateApiDocumentTask::encode).toList();
+        Path temporary = Files.createTempFile(manifest.getParent(), ".otd-", ".tmp");
+        try {
+            Files.write(temporary, entries);
+            AtomicFiles.replace(temporary, manifest);
+        } finally {
+            Files.deleteIfExists(temporary);
         }
     }
 
     private Map<Path, Path> createConversionPlan() {
         List<Path> inputs = getOpenApiFiles().getFiles().stream()
-                .map(File::toPath)
-                .map(path -> path.toAbsolutePath().normalize())
-                .distinct()
-                .sorted(Comparator.comparing(Path::toString))
-                .toList();
-
-        String configuredOutputName = getOutputFileName().getOrNull();
-        if (configuredOutputName != null && inputs.size() > 1) {
-            throw new GradleException(
-                    "openApiDocument.outputFileName can only be used with one OpenAPI file");
+                .map(file -> file.toPath().toAbsolutePath().normalize()).distinct()
+                .sorted(Comparator.comparing(Path::toString)).toList();
+        String custom = getOutputFileName().getOrNull();
+        if (custom != null && inputs.size() > 1) {
+            throw new GradleException("openApiDocument.outputFileName can only be used with one OpenAPI file");
         }
-
-        Path outputDirectory =
-                getOutputDirectory().get().getAsFile().toPath().toAbsolutePath().normalize();
-        Map<Path, Path> conversions = new LinkedHashMap<>();
-        Map<String, Path> destinations = new LinkedHashMap<>();
-
+        Path directory = getOutputDirectory().get().getAsFile().toPath().toAbsolutePath().normalize();
+        Map<Path, Path> plan = new LinkedHashMap<>();
+        Map<String, Path> destinations = new HashMap<>();
+        Set<Path> sources = Set.copyOf(inputs);
         for (Path input : inputs) {
-            String outputName = configuredOutputName != null
-                    ? normalizeOutputName(configuredOutputName)
-                    : normalizeOutputName(fileStem(input.getFileName().toString()));
-            Path output = outputDirectory.resolve(outputName).normalize();
-            String collisionKey = output.toString().toLowerCase(Locale.ROOT);
-            Path previousInput = destinations.putIfAbsent(collisionKey, input);
-            if (previousInput != null) {
-                throw new GradleException(
-                        "OpenAPI inputs produce the same output document '"
-                                + outputName
-                                + "': "
-                                + previousInput
-                                + " and "
-                                + input);
+            String file = input.getFileName().toString();
+            int dot = file.lastIndexOf('.');
+            String stem = dot > 0 ? file.substring(0, dot) : file;
+            String name = normalizeOutputName(custom == null ? stem : custom);
+            Path output = directory.resolve(name);
+            if (sources.contains(output)) throw new GradleException("Output would replace an OpenAPI input: " + output);
+            Path previous = destinations.putIfAbsent(name.toLowerCase(Locale.ROOT), input);
+            if (previous != null) {
+                throw new GradleException("OpenAPI inputs produce the same output document '" + name
+                        + "': " + previous + " and " + input);
             }
-            conversions.put(input, output);
+            plan.put(input, output);
         }
-        return conversions;
-    }
-
-    private void runOtd(Path input, Path output) {
-        if (!input.toFile().isFile()) {
-            throw new GradleException("OpenAPI input is not a file: " + input);
-        }
-
-        List<String> command = new ArrayList<>();
-        command.add(getOtdExecutable().get().getAsFile().getAbsolutePath());
-        command.addAll(getExecutableArgs().get());
-        command.add(input.toString());
-        command.add("--output");
-        command.add(output.toString());
-        command.add("--force");
-
-        getLogger().lifecycle("Generating API document {}", output);
-        execOperations.exec(spec -> spec.commandLine(command));
+        return plan;
     }
 
     private static String normalizeOutputName(String value) {
         String name = value.trim();
-        if (name.isEmpty()) {
-            throw new GradleException("openApiDocument.outputFileName must not be blank");
-        }
-
+        if (name.isEmpty()) throw new GradleException("openApiDocument.outputFileName must not be blank");
         try {
             Path path = Path.of(name);
-            if (path.isAbsolute()
-                    || path.getRoot() != null
-                    || path.getNameCount() != 1
-                    || !path.getFileName().toString().equals(name)
-                    || name.indexOf('/') >= 0
-                    || name.indexOf('\\') >= 0
-                    || name.indexOf(':') >= 0
-                    || name.equals(".")
-                    || name.equals("..")) {
-                throw new GradleException(
-                        "openApiDocument.outputFileName must be a file name, not a path: " + value);
+            if (path.getRoot() != null || !path.getFileName().toString().equals(name)
+                    || name.contains("/") || name.contains("\\") || name.contains(":")
+                    || name.equals(".") || name.equals("..")) {
+                throw new GradleException("openApiDocument.outputFileName must be a file name, not a path: " + value);
             }
         } catch (InvalidPathException error) {
             throw new GradleException("Invalid openApiDocument.outputFileName: " + value, error);
         }
-
         return name.toLowerCase(Locale.ROOT).endsWith(".xlsx") ? name : name + ".xlsx";
-    }
-
-    private static String fileStem(String fileName) {
-        int extension = fileName.lastIndexOf('.');
-        return extension > 0 ? fileName.substring(0, extension) : fileName;
     }
 }

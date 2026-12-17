@@ -3,11 +3,11 @@
  * @module cli/commands
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { CliOptions } from "../models/types";
-import { AppError } from "../models/types";
+import { AppError, type CliOptions } from "../models/types";
+import { ErrorMessages } from "../utils/error-handler";
 
 /** 버전 정보 */
 declare const OTD_VERSION: string | undefined;
@@ -19,7 +19,9 @@ const VERSION = resolveVersion({
   definedVersion: typeof OTD_VERSION !== "undefined" ? OTD_VERSION : undefined,
   envVersion: process.env.OTD_VERSION,
   npmPackageVersion: process.env.npm_package_version,
-  packageVersion: resolvePackageVersion(),
+  get packageVersion() {
+    return resolvePackageVersionFrom(dirname(fileURLToPath(import.meta.url)));
+  },
 });
 const BUILD_DATE = resolveBuildDate({
   definedBuildDate: typeof OTD_BUILD_DATE !== "undefined" ? OTD_BUILD_DATE : undefined,
@@ -70,132 +72,54 @@ export function parseCliArgs(args: string[]): CliOptions {
     version: false,
   };
 
-  let i = 0;
-  const positionalArgs: string[] = [];
-
-  while (i < args.length) {
+  let input = "";
+  for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (!arg) {
-      i++;
-      continue;
-    }
-    const result = parseOptionToken(arg, args, i, options);
-
-    if (result.type === "return") {
-      return options;
-    }
-
-    if (result.type === "advance") {
-      i = result.nextIndex;
-      continue;
-    }
-
-    if (result.type === "unknown") {
-      throw new AppError(
-        "UNKNOWN_OPTION",
-        `알 수 없는 옵션: ${arg}`,
-        "'otd --help'로 사용 가능한 옵션을 확인하세요."
-      );
-    }
-
-    positionalArgs.push(arg);
-    i++;
-  }
-
-  // help나 version이 아닌 경우 입력 파일 필수
-  if (!options.help && !options.version) {
-    if (positionalArgs.length === 0) {
-      // 인자가 없으면 도움말 표시
-      options.help = true;
-      return options;
-    }
-    options.inputPath = positionalArgs[0] ?? "";
-  }
-
-  return options;
-}
-
-function resolvePackageVersion(): string {
-  return resolvePackageVersionFrom(dirname(fileURLToPath(import.meta.url)));
-}
-
-export function resolvePackageVersionFrom(startDir: string): string {
-  let dir = startDir;
-
-  while (true) {
-    const packageJsonPath = join(dir, "package.json");
-    if (existsSync(packageJsonPath)) {
-      try {
-        const packageJson = JSON.parse(readFileSync(packageJsonPath, "utf8")) as {
-          version?: string;
-        };
-        if (packageJson.version) {
-          return packageJson.version;
+    if (!arg) continue;
+    switch (arg) {
+      case "--help":
+      case "-h":
+        return { ...options, help: true };
+      case "--version":
+      case "-v":
+        return { ...options, version: true };
+      case "--force":
+      case "-f":
+        options.force = true;
+        break;
+      case "--output":
+      case "-o": {
+        const output = args[++i];
+        if (!output || output.startsWith("-")) {
+          throw new AppError(
+            "MISSING_ARGUMENT",
+            "--output 옵션에 경로가 필요합니다.",
+            "사용법: otd -o <경로> <입력파일>"
+          );
         }
-      } catch {
-        // Ignore unreadable or invalid package.json and continue traversing
+        options.outputPath = output;
+        break;
       }
+      default:
+        if (arg.startsWith("-")) throw ErrorMessages.unknownOption(arg);
+        input ||= arg;
     }
-
-    const parentDir = dirname(dir);
-    if (parentDir === dir) {
-      break;
-    }
-    dir = parentDir;
   }
-
-  return DEFAULT_VERSION;
+  return { ...options, inputPath: input, help: !input };
 }
 
-type OptionParseResult =
-  | { type: "return" }
-  | { type: "advance"; nextIndex: number }
-  | { type: "unknown" }
-  | { type: "none" };
-
-function parseOptionToken(
-  arg: string,
-  args: string[],
-  index: number,
-  options: CliOptions
-): OptionParseResult {
-  // --help, -h 처리 (FR-016: 우선순위)
-  if (arg === "--help" || arg === "-h") {
-    options.help = true;
-    return { type: "return" };
-  }
-
-  // --version, -v 처리 (FR-016: 우선순위)
-  if (arg === "--version" || arg === "-v") {
-    options.version = true;
-    return { type: "return" };
-  }
-
-  // --output, -o 옵션
-  if (arg === "--output" || arg === "-o") {
-    const outputPath = args[index + 1];
-    if (!outputPath || outputPath.startsWith("-")) {
-      throw new AppError(
-        "MISSING_ARGUMENT",
-        "--output 옵션에 경로가 필요합니다.",
-        "사용법: otd -o <경로> <입력파일>"
-      );
+export function resolvePackageVersionFrom(dir: string): string {
+  for (;;) {
+    try {
+      const { version } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      if (version) return version;
+    } catch {
+      // 파일이 없거나 읽을 수 없으면 상위 디렉토리에서 계속 찾는다.
     }
-    options.outputPath = outputPath;
-    return { type: "advance", nextIndex: index + 2 };
+    const parent = dirname(dir);
+    if (parent === dir) return DEFAULT_VERSION;
+    dir = parent;
   }
-
-  // --force, -f 옵션
-  if (arg === "--force" || arg === "-f") {
-    options.force = true;
-    return { type: "advance", nextIndex: index + 1 };
-  }
-
-  if (arg.startsWith("-")) {
-    return { type: "unknown" };
-  }
-
-  return { type: "none" };
 }
 
 /**

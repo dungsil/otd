@@ -6,6 +6,9 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import { existsSync, unlinkSync } from "node:fs";
 import { $ } from "bun";
+import { parseOpenApi } from "../src/parser/openapi-parser";
+import { extractEndpoints } from "../src/transformer/endpoint-extractor";
+import { createWorkbook } from "../src/writer/xlsx-writer";
 
 describe("Performance Tests", () => {
   const testOutputs: string[] = [];
@@ -72,6 +75,28 @@ describe("Performance Tests", () => {
   });
 
   describe("대용량 처리", () => {
+    it("preserves every endpoint in a large single-tag sheet", async () => {
+      const data = extractEndpoints(await parseOpenApi("tests/fixtures/large-100-endpoints.yaml"));
+      const count = Number(process.env.OTD_BENCH_ENDPOINTS ?? 1000);
+      const endpoints = Array.from({ length: count }, (_, i) => ({
+        ...data.endpoints[i % data.endpoints.length],
+        path: `/items/${i}`,
+        tags: ["x"],
+      }));
+      const start = performance.now();
+      const workbook = createWorkbook({ ...data, endpoints });
+      const elapsed = performance.now() - start;
+      const sheet = workbook.getWorksheet("x API");
+      const paths: string[] = [];
+      sheet?.eachRow((row) => {
+        if (row.getCell(2).text === "메서드") paths.push(row.getCell(5).text);
+      });
+      expect(paths).toEqual(endpoints.map((e) => e.path));
+      console.log(
+        `createWorkbook: ${count} endpoints, ${sheet?.rowCount} detail rows, ${elapsed.toFixed(2)}ms`
+      );
+    }, 30_000);
+
     it("복잡한 스키마를 가진 문서를 처리할 수 있어야 한다", async () => {
       const input = "tests/fixtures/complete.yaml";
       const output = "tests/fixtures/complete-perf-output.xlsx";
